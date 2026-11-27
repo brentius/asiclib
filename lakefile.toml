@@ -1,0 +1,13 @@
+name = "asiclib"
+version = "0.1.0"
+defaultTargets = ["ASIClib", "ASIClibTest"]
+moreLeanArgs = ["-DwarningAsError=true"]
+
+[[lean_lib]]
+name = "ASIClib"
+srcDir = "lean"
+
+# Smoke tests and examples; instance checks use `native_decide`.
+[[lean_lib]]
+name = "ASIClibTest"
+srcDir = "lean"

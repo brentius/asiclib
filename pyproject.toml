@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "asiclib"
+version = "0.1.0"
+description = "Certified verification for any RTL: Yosys netlists to Lean models, checked by the Lean kernel"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+
+[project.scripts]
+asiclib = "asiclib.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["frontend"]
+
+[tool.pytest.ini_options]
+testpaths = ["frontend/tests"]
+pythonpath = ["frontend"]

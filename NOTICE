@@ -1,0 +1,5 @@
+ASIClib
+Copyright 2026 the ASIClib authors
+
+Parts of the Lean library (lean/ASIClib/) are adapted from the verification of
+the Metronome chip, also under the Apache License 2.0.

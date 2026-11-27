@@ -1,0 +1,78 @@
+"""Elaborate a design with Yosys into the normalised netlist the emitter reads.
+
+The recipe is fixed, recorded with every result and hashed with the sources,
+so a generated model always names the exact netlist it came from:
+
+* `read_verilog -sv` with the design's include directories and defines;
+* `blackbox` for modules modelled only by a contract;
+* `hierarchy -check -top`; `proc` (processes to netlist cells);
+* `keep_hierarchy` on cut modules, then `flatten -noscopeinfo` (everything
+  else is inlined; no scope metadata cells);
+* `opt_expr; opt_clean` (constant folding and dead-net removal only);
+* `memory -nomap` (memories stay word-level `$mem_v2` cells, not flip-flops);
+* `dffunmap` (enable and sync-reset flip-flop variants become plain `$dff` /
+  `$adff` plus muxes, so the emitter only meets the basic kinds);
+* `opt_clean`, `write_json`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+
+from asiclib import tools
+from asiclib.config import Design
+from asiclib.errors import ASIClibError
+from asiclib.netlist import Netlist
+
+
+def _q(value: str | Path) -> str:
+    text = str(value).replace("\\", "/")
+    if '"' in text:
+        raise ASIClibError(f"path or value contains a double quote: {text}")
+    return f'"{text}"'
+
+
+def script(design: Design, out_json: Path) -> str:
+    """The Yosys script for `design`."""
+    lines = []
+    flags = " ".join([f"-I {_q(d)}" for d in design.include_dirs] +
+                     [f"-D{k}={v}" if v != "" else f"-D{k}" for k, v in design.defines.items()])
+    for source in design.sources:
+        lines.append(f"read_verilog -sv {flags} {_q(source)}".replace("  ", " "))
+    for module in design.blackboxes:
+        lines.append(f"blackbox {module}")
+    lines.append(f"hierarchy -check -top {design.top}")
+    lines.append("proc")
+    for module in design.cuts:
+        lines.append(f"setattr -mod -set keep_hierarchy 1 {module}")
+    lines += ["flatten -noscopeinfo", "opt_expr", "opt_clean", "memory -nomap", "dffunmap", "opt_clean",
+              f"write_json {_q(out_json)}"]
+    return "\n".join(lines) + "\n"
+
+
+def source_digest(design: Design) -> str:
+    """SHA-256 over the source names and contents, in order."""
+    digest = hashlib.sha256()
+    for source in design.sources:
+        digest.update(source.name.encode() + b"\0" + hashlib.sha256(source.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def elaborate(design: Design, workdir: str | Path | None = None) -> Netlist:
+    """Run Yosys on `design` and return the parsed netlist."""
+    yosys = tools.require("yosys")
+    with tempfile.TemporaryDirectory(prefix="asiclib-") as tmp:
+        work = Path(workdir) if workdir else Path(tmp)
+        work.mkdir(parents=True, exist_ok=True)
+        out_json = work / "design.json"
+        text = script(design, out_json)
+        (work / "elaborate.ys").write_text(text, encoding="utf-8")
+        result = tools.run([yosys, "-q", "-s", work / "elaborate.ys"], work)
+        if result.returncode != 0 or not out_json.is_file():
+            raise ASIClibError(f"Yosys elaboration failed:\n{result.stdout.strip()}")
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+    return Netlist.from_json(data, top=design.top, script=text, digest=source_digest(design),
+                             log=result.stdout)

@@ -1,0 +1,213 @@
+"""What a design is made of, against what ASIClib can (or will) model.
+
+The inventory is the first thing to run on a new design. It lists every cell
+kind after the normalising elaboration, the registers, memories, clock
+domains and blackboxes, and classifies each cell kind by the milestone that
+covers it. A design is "ready for M1" when nothing lands in a later bucket.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field
+
+from asiclib.netlist import Module, Netlist
+
+# Word-level combinational cells: Lean semantics in `ASIClib.Cells` (M2).
+COMBINATIONAL = frozenset("""
+$not $pos $neg $and $or $xor $xnor
+$reduce_and $reduce_or $reduce_xor $reduce_xnor $reduce_bool
+$logic_not $logic_and $logic_or
+$shl $shr $sshl $sshr $shift $shiftx
+$lt $le $eq $ne $eqx $nex $ge $gt
+$add $sub $mul $div $mod $divfloor $modfloor $pow
+$mux $pmux $bmux $demux $bwmux $concat $slice $lut $sop
+""".split())
+
+# Registers the single-clock model handles directly (M1).
+REGISTERS = frozenset({"$dff", "$adff"})
+
+# Word-level memories (M2).
+MEMORIES = frozenset({"$mem_v2", "$mem"})
+
+# Embedded assertions and formal-only cells: the tier-1 property source.
+FORMAL = frozenset("""
+$assert $assume $cover $live $fair $check
+$anyconst $anyseq $allconst $allseq $anyinit $initstate
+""".split())
+
+# Need a later milestone: latches, set/reset and load flops, global-clock flops.
+LATER = {
+    "$dlatch": "latch (clock-event model)",
+    "$adlatch": "latch (clock-event model)",
+    "$dlatchsr": "latch (clock-event model)",
+    "$sr": "set/reset latch (clock-event model)",
+    "$dffsr": "flop with async set and reset",
+    "$dffsre": "flop with async set and reset",
+    "$aldff": "flop with async load",
+    "$aldffe": "flop with async load",
+    "$ff": "global-clock flop (formal designs)",
+    "$fsm": "extracted FSM (do not run fsm passes)",
+    "$tribuf": "tri-state buffer (4-state mode)",
+    "$print": "simulation print (ignored by the model)",
+}
+
+# Fine-grained gate cells (`$_AND_`, `$_DFF_P_`, ...) appear in gate-level
+# netlists: the equivalence-checking milestone.
+GATE_PREFIX = "$_"
+
+
+def classify(kind: str) -> str:
+    if kind in COMBINATIONAL:
+        return "combinational"
+    if kind in REGISTERS:
+        return "register"
+    if kind in MEMORIES:
+        return "memory"
+    if kind in FORMAL:
+        return "formal"
+    if kind.startswith(GATE_PREFIX):
+        return "gate"
+    if kind in LATER:
+        return "later"
+    if kind.startswith("$"):
+        return "unknown"
+    return "instance"
+
+
+@dataclass
+class ModuleReport:
+    name: str
+    inputs: dict[str, int]
+    outputs: dict[str, int]
+    inouts: dict[str, int]
+    cells: Counter
+    register_bits: int
+    registers: int
+    memories: list[tuple[str, int, int]]
+    clocks: list[tuple]
+    async_resets: list[tuple]
+    instances: dict[str, str]
+    issues: list[str] = field(default_factory=list)
+
+
+def _module_report(netlist: Netlist, module: Module) -> ModuleReport:
+    cells = Counter(cell.type for cell in module.cells.values())
+    clocks, resets = [], []
+    register_bits = registers = 0
+    memories = []
+    instances = {}
+    issues = []
+    for cell in module.cells.values():
+        kind = classify(cell.type)
+        if kind == "register":
+            registers += 1
+            register_bits += len(cell.connections.get("Q", ()))
+            clock = (cell.connections.get("CLK"), cell.param("CLK_POLARITY"))
+            if clock not in clocks:
+                clocks.append(clock)
+            if cell.type == "$adff":
+                arst = (cell.connections.get("ARST"), cell.param("ARST_POLARITY"))
+                if arst not in resets:
+                    resets.append(arst)
+        elif kind == "memory":
+            memories.append((cell.name, cell.param("SIZE"), cell.param("WIDTH")))
+        elif kind == "instance":
+            target = netlist.modules.get(cell.type)
+            instances[cell.name] = cell.type
+            if target is None:
+                issues.append(f"instance {cell.name} of undefined module {cell.type}")
+        elif kind == "later":
+            issues.append(f"{cell.type}: {LATER[cell.type]}")
+        elif kind == "unknown":
+            issues.append(f"{cell.type}: unknown internal cell")
+    if len(clocks) > 1:
+        issues.append(f"{len(clocks)} clock domains (clock net, polarity); M1 handles one")
+    widths = lambda d: {p.name: p.width for p in module.ports.values() if p.direction == d}
+    return ModuleReport(module.name, widths("input"), widths("output"), widths("inout"), cells,
+                        register_bits, registers, memories, clocks, resets, instances,
+                        sorted(set(issues)))
+
+
+@dataclass
+class Inventory:
+    top: str
+    digest: str
+    modules: list[ModuleReport]
+
+    @property
+    def issues(self) -> list[str]:
+        return [f"{m.name}: {issue}" for m in self.modules for issue in m.issues]
+
+    def by_status(self) -> dict[str, Counter]:
+        out: dict[str, Counter] = {}
+        for report in self.modules:
+            for kind, count in report.cells.items():
+                out.setdefault(classify(kind), Counter())[kind] += count
+        return out
+
+    def to_json(self) -> dict:
+        return {
+            "top": self.top,
+            "source_sha256": self.digest,
+            "issues": self.issues,
+            "modules": [{
+                "name": m.name, "inputs": m.inputs, "outputs": m.outputs, "inouts": m.inouts,
+                "cells": dict(sorted(m.cells.items())), "registers": m.registers,
+                "register_bits": m.register_bits,
+                "memories": [{"cell": c, "words": s, "width": w} for c, s, w in m.memories],
+                "clock_domains": len(m.clocks), "async_resets": len(m.async_resets),
+                "instances": m.instances, "issues": m.issues,
+            } for m in self.modules],
+        }
+
+    def render(self) -> str:
+        lines = [f"design {self.top}  (sources sha256 {self.digest[:16]}...)"]
+        for m in self.modules:
+            bits = lambda d: sum(d.values())
+            lines.append("")
+            lines.append(f"module {m.name}")
+            lines.append(f"  ports: {len(m.inputs)} in ({bits(m.inputs)} bits), "
+                         f"{len(m.outputs)} out ({bits(m.outputs)} bits), {len(m.inouts)} inout")
+            lines.append(f"  registers: {m.registers} cells, {m.register_bits} bits; "
+                         f"clock domains: {len(m.clocks)}; async resets: {len(m.async_resets)}")
+            for cell, words, width in m.memories:
+                lines.append(f"  memory {cell}: {words} x {width}")
+            for mod, n in sorted(Counter(m.instances.values()).items()):
+                lines.append(f"  instances of {mod}: {n}")
+        lines.append("")
+        lines.append("cell kinds by status:")
+        for status, counter in sorted(self.by_status().items()):
+            listed = ", ".join(f"{k} x{n}" for k, n in sorted(counter.items()))
+            lines.append(f"  {status:13} {listed}")
+        lines.append("")
+        if self.issues:
+            lines.append("not yet modelled (M1 would reject):")
+            lines += [f"  - {issue}" for issue in self.issues]
+        else:
+            lines.append("ready for M1: every cell kind is in the planned subset")
+        return "\n".join(lines)
+
+
+def inventory(netlist: Netlist) -> Inventory:
+    """Report the top module and every non-blackbox module it still instantiates."""
+    seen, order = set(), []
+
+    def visit(name: str) -> None:
+        if name in seen or name not in netlist.modules:
+            return
+        seen.add(name)
+        module = netlist.modules[name]
+        order.append(module)
+        for cell in module.cells.values():
+            if not cell.internal:
+                visit(cell.type)
+
+    visit(netlist.top)
+    reports = [_module_report(netlist, m) for m in order if not m.blackbox]
+    blackboxes = {m.name for m in order if m.blackbox}
+    for report in reports:
+        counts = Counter(t for t in report.instances.values() if t in blackboxes)
+        report.issues = sorted(set(report.issues) | {
+            f"blackbox {name} x{n}: needs a declared contract" for name, n in counts.items()})
+    return Inventory(netlist.top, netlist.digest, reports)

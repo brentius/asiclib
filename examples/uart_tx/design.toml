@@ -1,0 +1,11 @@
+[design]
+name = "uart_tx"
+top = "uart_tx"
+sources = ["rtl/uart_tx.v"]
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst_n"
+active_low = true
