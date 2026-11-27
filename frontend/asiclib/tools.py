@@ -61,11 +61,12 @@ def _env() -> dict[str, str]:
     return env
 
 
-def run(command: list[str | Path], cwd: str | Path, timeout: float = 900) -> subprocess.CompletedProcess:
-    """Run a tool, capturing stdout and stderr together."""
+def run(command: list[str | Path], cwd: str | Path, timeout: float = 900,
+        input: str | None = None) -> subprocess.CompletedProcess:
+    """Run a tool, capturing stdout and stderr together; `input` is its stdin."""
     return subprocess.run([str(c) for c in command], cwd=cwd, text=True, encoding="utf-8",
                           errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          timeout=timeout, env=_env())
+                          timeout=timeout, env=_env(), input=input)
 
 
 def version(tool: str) -> str | None:

@@ -67,6 +67,7 @@ class Module:
     cells: dict[str, Cell]
     netnames: dict[str, tuple[Bit, ...]]
     attributes: dict[str, str]
+    net_attributes: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @property
     def blackbox(self) -> bool:
@@ -93,7 +94,8 @@ class Netlist:
                              dict(v.get("port_directions", {})), dict(v.get("attributes", {})))
                      for c, v in raw.get("cells", {}).items()}
             nets = {n: tuple(v["bits"]) for n, v in raw.get("netnames", {}).items()}
-            modules[name] = Module(name, ports, cells, nets, dict(raw.get("attributes", {})))
+            net_attrs = {n: dict(v.get("attributes", {})) for n, v in raw.get("netnames", {}).items()}
+            modules[name] = Module(name, ports, cells, nets, dict(raw.get("attributes", {})), net_attrs)
         if top not in modules:
             raise ASIClibError(f"top module {top!r} not in the netlist")
         return cls(modules, top, script, digest, log)

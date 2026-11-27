@@ -3,7 +3,8 @@
 The inventory is the first thing to run on a new design. It lists every cell
 kind after the normalising elaboration, the registers, memories, clock
 domains and blackboxes, and classifies each cell kind by the milestone that
-covers it. A design is "ready for M1" when nothing lands in a later bucket.
+covers it. A design is "ready" when nothing lands in a later bucket: `asiclib gen`
+then models all of it.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from dataclasses import dataclass, field
 
 from asiclib.netlist import Module, Netlist
 
-# Word-level combinational cells: Lean semantics in `ASIClib.Cells` (M2).
+# Word-level combinational cells: Lean semantics in `ASIClib.Cells`.
 COMBINATIONAL = frozenset("""
 $not $pos $neg $and $or $xor $xnor
 $reduce_and $reduce_or $reduce_xor $reduce_xnor $reduce_bool
@@ -24,10 +25,10 @@ $add $sub $mul $div $mod $divfloor $modfloor $pow
 $mux $pmux $bmux $demux $bwmux $concat $slice $lut $sop
 """.split())
 
-# Registers the single-clock model handles directly (M1).
+# Registers the single-clock model handles directly.
 REGISTERS = frozenset({"$dff", "$adff"})
 
-# Word-level memories (M2).
+# Word-level memories (`$mem_v2`; `$mem` needs `memory_collect`).
 MEMORIES = frozenset({"$mem_v2", "$mem"})
 
 # Embedded assertions and formal-only cells: the tier-1 property source.
@@ -122,7 +123,7 @@ def _module_report(netlist: Netlist, module: Module) -> ModuleReport:
         elif kind == "unknown":
             issues.append(f"{cell.type}: unknown internal cell")
     if len(clocks) > 1:
-        issues.append(f"{len(clocks)} clock domains (clock net, polarity); M1 handles one")
+        issues.append(f"{len(clocks)} clock domains (clock net, polarity); the model handles one")
     widths = lambda d: {p.name: p.width for p in module.ports.values() if p.direction == d}
     return ModuleReport(module.name, widths("input"), widths("output"), widths("inout"), cells,
                         register_bits, registers, memories, clocks, resets, instances,
@@ -182,10 +183,10 @@ class Inventory:
             lines.append(f"  {status:13} {listed}")
         lines.append("")
         if self.issues:
-            lines.append("not yet modelled (M1 would reject):")
+            lines.append("not yet modelled (`asiclib gen` would reject):")
             lines += [f"  - {issue}" for issue in self.issues]
         else:
-            lines.append("ready for M1: every cell kind is in the planned subset")
+            lines.append("ready: every cell kind is modelled (`asiclib gen`)")
         return "\n".join(lines)
 
 

@@ -1,0 +1,706 @@
+"""The bit-level IR between a Yosys netlist and an emitted model.
+
+`build(netlist, design)` turns the top module of a normalised netlist into a
+`Model`: inputs, outputs, state (registers and memories), and a list of
+word-level nodes in dependency order. Every bus a node reads is a `Bus`: a
+list of pieces, each a slice of one named signal or a constant, so arbitrary
+bit slicing and concatenation in the netlist become explicit wiring.
+
+The builder fails closed: anything it cannot model exactly is an error
+naming the cell or net, never a silent approximation. The only freedoms it
+takes are Yosys's own `x` values, each recorded in `Model.xsites`.
+
+Cycle-level semantics (recorded in `Model.assumptions`):
+
+* one clock edge per step; inputs are applied after the edge and held;
+* an asynchronous reset is sampled with the inputs: while asserted the
+  register reads as its reset value, and the next edge keeps that value
+  (Yosys's `async2sync` transform);
+* registers without an `init` attribute start at 0.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+import keyword
+import re
+
+from asiclib.config import Design
+from asiclib.errors import ASIClibError, Unsupported
+from asiclib.netlist import Bit, Cell, Module, Netlist, param_int
+
+# ---------------------------------------------------------------------------
+# IR data
+
+
+@dataclass(frozen=True)
+class Ref:
+    """A named signal: `space` is "i" (input), "s" (state) or "w" (node)."""
+    space: str
+    name: str
+
+
+@dataclass(frozen=True)
+class Piece:
+    """`length` bits: a slice `[lo, lo+length)` of `ref`, or the constant `value`."""
+    length: int
+    ref: Ref | None = None
+    lo: int = 0
+    value: int = 0
+
+
+Bus = list  # list[Piece], least significant piece first
+
+
+@dataclass
+class Signal:
+    name: str
+    width: int
+    origin: str  # the netlist name, for the manifest
+
+
+@dataclass
+class StateVar(Signal):
+    init: int = 0
+    next: str | None = None  # node name computing the next value
+
+
+@dataclass
+class Memory:
+    name: str
+    origin: str
+    size: int
+    width: int
+    offset: int
+    init: list[int]
+    next: str | None = None
+
+
+@dataclass
+class Node:
+    name: str
+    width: int          # 0 for memory-valued nodes
+    op: str             # a Cells function, "bus", "arst", "memRead", "memWrite"
+    args: list          # Bus | str | int | bool, by op
+    origin: str = ""
+
+    def refs(self) -> set[str]:
+        out = set()
+        for arg in self.args:
+            if isinstance(arg, list):
+                out |= {p.ref.name for p in arg if p.ref and p.ref.space == "w"}
+            elif isinstance(arg, Ref) and arg.space == "w":
+                out.add(arg.name)
+        return out
+
+
+@dataclass
+class Model:
+    name: str
+    top: str
+    digest: str
+    script: str
+    clock: str | None
+    inputs: list[Signal]
+    outputs: list[tuple[Signal, Bus]]
+    states: list[StateVar]
+    memories: list[Memory]
+    nodes: list[Node]                     # dependency order
+    xsites: list[str] = field(default_factory=list)
+    assumptions: list[str] = field(default_factory=list)
+    negedge: bool = False                 # registers trigger on the falling clock edge
+    blackboxes: dict[str, list[str]] = field(default_factory=dict)  # kind -> instance order
+
+    def node(self, name: str) -> Node:
+        return self._index[name]
+
+    def __post_init__(self):
+        self._index = {n.name: n for n in self.nodes}
+
+    def cone(self, roots: list) -> list[Node]:
+        """The nodes `roots` (buses or node names) depend on, in dependency order."""
+        need, stack = set(), []
+        for root in roots:
+            if isinstance(root, str):
+                stack.append(root)
+            else:
+                stack += [p.ref.name for p in root if p.ref and p.ref.space == "w"]
+        while stack:
+            name = stack.pop()
+            if name in need:
+                continue
+            need.add(name)
+            stack += self._index[name].refs()
+        return [n for n in self.nodes if n.name in need]
+
+
+# ---------------------------------------------------------------------------
+# Names
+
+LEAN_KEYWORDS = frozenset("""
+abbrev at axiom by calc class decreasing_by def deriving do else end example extends for fun
+have if import in inductive infix instance let local macro match mut namespace notation open
+partial private protected return section set_option show structure syntax termination_by
+then theorem this universe unsafe variable where with from Type Prop Sort true false
+next out init step obs machine system Input State Output
+""".split())
+
+
+def sanitize(name: str) -> str:
+    text = name.lstrip("\\")
+    text = re.sub(r"[^A-Za-z0-9_]", "_", text).strip("_") or "x"
+    if text[0].isdigit():
+        text = "n_" + text
+    if text in LEAN_KEYWORDS or keyword.iskeyword(text):
+        text += "_"
+    return text
+
+
+class Names:
+    def __init__(self):
+        self.used: set[str] = set()
+
+    def fresh(self, name: str) -> str:
+        base = sanitize(name)
+        out, k = base, 1
+        while out in self.used:
+            k += 1
+            out = f"{base}_{k}"
+        self.used.add(out)
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Cell kinds
+
+UNARY = {"$not": "not", "$pos": "pos", "$neg": "neg"}
+BINARY = {"$and": "and", "$or": "or", "$xor": "xor", "$xnor": "xnor",
+          "$add": "add", "$sub": "sub", "$mul": "mul",
+          "$lt": "lt", "$le": "le", "$gt": "gt", "$ge": "ge",
+          "$eq": "eq", "$ne": "ne", "$eqx": "eq", "$nex": "ne"}
+SHIFTS = {"$shl": "shl", "$sshl": "sshl", "$shr": "shr", "$sshr": "sshr"}
+REDUCE = {"$reduce_and": "reduceAnd", "$reduce_or": "reduceOr", "$reduce_xor": "reduceXor",
+          "$reduce_xnor": "reduceXnor", "$reduce_bool": "reduceBool", "$logic_not": "logicNot"}
+LOGIC2 = {"$logic_and": "logicAnd", "$logic_or": "logicOr"}
+DIVMOD = {"$div": "div", "$mod": "mod", "$divfloor": "divfloor", "$modfloor": "modfloor"}
+OTHER = {"$shift", "$shiftx", "$mux", "$bwmux", "$pmux", "$bmux", "$demux", "$pow", "$lut", "$sop"}
+ALIASES = {"$concat", "$slice"}
+IGNORED = {"$print", "$check", "$assert", "$assume", "$cover", "$live", "$fair"}
+
+
+def _where(cell: Cell) -> str:
+    src = cell.attributes.get("src", "")
+    src = src.split("/")[-1].split("\\")[-1] if src else ""
+    return f"{cell.type} {cell.name}" + (f" ({src})" if src else "")
+
+
+def _bits_value(text: str, what: str, xsites: list[str]) -> int:
+    """A Yosys constant string (MSB first, may contain x/z) as an int, x→0."""
+    if any(c not in "01" for c in text):
+        xsites.append(f"{what}: undefined bits in {text!r} taken as 0")
+    return int("".join("1" if c == "1" else "0" for c in text) or "0", 2)
+
+
+# ---------------------------------------------------------------------------
+# Builder
+
+
+class _Builder:
+    def __init__(self, netlist: Netlist, design: Design | None, name: str):
+        self.net = netlist
+        self.mod: Module = netlist.top_module
+        self.design = design
+        self.name = name
+        # Separate pools: fields of different structures may share a name;
+        # `let` names must avoid the binders `s` and `i`.
+        self.in_names, self.st_names, self.out_names, self.names = Names(), Names(), Names(), Names()
+        self.names.used |= {"s", "i"}
+        self.driver: dict[int, tuple[Ref, int]] = {}
+        self.alias: dict[int, Bit] = {}
+        self.nodes: dict[str, Node] = {}
+        self.pending: list[tuple[str, Cell]] = []  # combinational nodes to fill
+        self.inputs: list[Signal] = []
+        self.outputs: list[tuple[Signal, Bus]] = []
+        self.states: list[StateVar] = []
+        self.memories: list[Memory] = []
+        self.xsites: list[str] = []
+        self.assumptions: list[str] = []
+        self.wire_count = 0
+        self.deferred: list = []
+
+    # -- driving ------------------------------------------------------------
+
+    def drive(self, bits, ref: Ref, what: str) -> None:
+        for k, bit in enumerate(bits):
+            if isinstance(bit, str):
+                raise ASIClibError(f"{what} drives the constant bit {bit!r}")
+            if bit in self.driver or bit in self.alias:
+                raise ASIClibError(f"net bit {bit} has more than one driver ({what})")
+            self.driver[bit] = (ref, k)
+
+    def resolve(self, bit: Bit, seen=()) -> tuple[Ref, int] | str:
+        if isinstance(bit, str):
+            return bit
+        if bit in self.driver:
+            return self.driver[bit]
+        if bit in self.alias:
+            if bit in seen:
+                raise ASIClibError(f"combinational loop through $concat/$slice at net bit {bit}")
+            return self.resolve(self.alias[bit], seen + (bit,))
+        raise ASIClibError(f"net bit {bit} ({self.netname(bit)}) is undriven")
+
+    def netname(self, bit: int) -> str:
+        best = None
+        for name, bits in self.mod.netnames.items():
+            if bit in bits and (best is None or (best.startswith("$") and not name.startswith("$"))):
+                best = f"{name}[{bits.index(bit)}]" if len(bits) > 1 else name
+        return best or f"bit {bit}"
+
+    def bus(self, bits, what: str) -> Bus:
+        pieces: list[Piece] = []
+        for bit in bits:
+            r = self.resolve(bit)
+            if isinstance(r, str):
+                if r == "z":
+                    raise Unsupported(f"{what}: high-impedance constant (z)")
+                if r == "x":
+                    self.xsites.append(f"{what}: constant x taken as 0")
+                v = 1 if r == "1" else 0
+                last = pieces[-1] if pieces else None
+                if last and last.ref is None:
+                    pieces[-1] = Piece(last.length + 1, None, 0, last.value | (v << last.length))
+                else:
+                    pieces.append(Piece(1, None, 0, v))
+            else:
+                ref, k = r
+                last = pieces[-1] if pieces else None
+                if last and last.ref == ref and last.lo + last.length == k:
+                    pieces[-1] = Piece(last.length + 1, ref, last.lo)
+                else:
+                    pieces.append(Piece(1, ref, k))
+        return pieces
+
+    def node(self, name: str, width: int, op: str, args: list, origin: str = "") -> Node:
+        n = Node(name, width, op, args, origin)
+        self.nodes[name] = n
+        return n
+
+    def fresh_wire(self, hint: str = "w") -> str:
+        self.wire_count += 1
+        return self.names.fresh(f"{hint}{self.wire_count}")
+
+    # -- structure ------------------------------------------------------------
+
+    def public_name(self, bits) -> str | None:
+        bits = tuple(bits)
+        for name, nbits in sorted(self.mod.netnames.items(), key=lambda kv: kv[0].startswith("$")):
+            if nbits == bits:
+                return None if name.startswith("$") else name
+        return None
+
+    def clock(self) -> int | None:
+        """The one clock net: from the design, or the unique net on every clock pin."""
+        found = set()
+        for c in self.mod.cells.values():
+            if c.type in ("$dff", "$adff"):
+                found.add(c.connections["CLK"][0])
+            elif c.type == "$mem_v2":
+                for port, enable in (("WR_CLK", "WR_CLK_ENABLE"), ("RD_CLK", "RD_CLK_ENABLE")):
+                    for j, bit in enumerate(c.connections[port]):
+                        if (c.param(enable) >> j) & 1:
+                            found.add(bit)
+        if self.design and self.design.clock:
+            port = self.mod.ports.get(self.design.clock)
+            if port is None or port.width != 1:
+                raise ASIClibError(f"clock {self.design.clock!r} is not a 1-bit port of {self.mod.name}")
+            want = port.bits[0]
+            if found - {want}:
+                raise Unsupported(f"registers clocked by nets other than {self.design.clock!r}: "
+                                  f"{sorted(self.netname(b) for b in found - {want})}")
+            return want
+        if len(found) > 1:
+            raise Unsupported(f"{len(found)} clock nets ({sorted(self.netname(b) for b in found)}); "
+                              f"M1 models one clock domain")
+        return next(iter(found)) if found else None
+
+    def build(self):
+        mod = self.mod
+        for p in mod.ports.values():
+            if p.direction == "inout":
+                raise Unsupported(f"inout port {p.name}")
+        clk_bit = self.clock()
+        self.clock_name = None
+        polarity = set()  # every clocked element, registers and memory ports alike
+        for c in mod.cells.values():
+            if c.type in ("$dff", "$adff"):
+                polarity.add(c.param("CLK_POLARITY"))
+            elif c.type == "$mem_v2":
+                for port in ("RD", "WR"):
+                    for j in range(c.param(f"{port}_PORTS")):
+                        if (c.param(f"{port}_CLK_ENABLE") >> j) & 1:
+                            polarity.add((c.param(f"{port}_CLK_POLARITY") >> j) & 1)
+        if len(polarity) > 1:
+            raise Unsupported("registers or memory ports on both clock edges; the model has one edge")
+        self.edge = 0 if polarity == {0} else 1
+        if polarity == {0}:
+            self.assumptions.append("everything is negative-edge triggered; a step is one falling edge")
+
+        # inputs
+        for p in mod.ports.values():
+            if p.direction != "input":
+                continue
+            if clk_bit is not None and p.bits == (clk_bit,):
+                self.clock_name = p.name
+                continue
+            sig = Signal(self.in_names.fresh(p.name), p.width, p.name)
+            self.inputs.append(sig)
+            self.drive(p.bits, Ref("i", sig.name), f"input {p.name}")
+
+        # blackbox instances: outputs become free inputs, inputs extra outputs.
+        # All instances of one module share one wide field per pin (instance k
+        # at slice k * width), so thousands of instances stay a few fields.
+        self.bb_outputs = []
+        clocked_bbs: set[str] = set()
+        groups: dict[str, list[Cell]] = defaultdict(list)
+        for c in mod.cells.values():
+            if c.internal:
+                continue
+            target = self.net.modules.get(c.type)
+            if target is None or not target.blackbox:
+                raise Unsupported(f"instance {c.name} of {c.type} was not flattened "
+                                  f"(only declared blackboxes may remain)")
+            groups[c.type].append(c)
+        for kind, insts in groups.items():
+            for port in sorted(insts[0].connections):
+                d = insts[0].port_directions.get(port)
+                if len({len(c.connections.get(port, ())) for c in insts}) != 1:
+                    raise Unsupported(f"blackbox {kind}.{port}: instances differ in width")
+                if (d == "input" and clk_bit is not None
+                        and any(clk_bit in c.connections[port] for c in insts)):
+                    if any(c.connections[port] != (clk_bit,) for c in insts):
+                        raise Unsupported(f"blackbox {kind}.{port} mixes the clock with data")
+                    clocked_bbs.add(kind)
+                    continue
+                bits = tuple(bit for c in insts for bit in c.connections[port])
+                origin = f"{kind}.{port} (x{len(insts)})"
+                if d == "output":
+                    sig = Signal(self.in_names.fresh(f"{kind}_{port}"), len(bits), origin)
+                    self.inputs.append(sig)
+                    self.drive(bits, Ref("i", sig.name), f"blackbox output {kind}.{port}")
+                elif d == "input":
+                    self.bb_outputs.append((f"{kind}_{port}", origin, bits))
+                else:
+                    raise Unsupported(f"blackbox {kind}.{port}: direction {d}")
+            self.assumptions.append(
+                f"blackbox {kind} x{len(insts)}: outputs are free inputs, inputs are observed as "
+                f"outputs; one field per pin, instance k at slice k*width (order in the manifest)"
+                + ("; its clock pin is not observed" if kind in clocked_bbs else ""))
+        self.blackbox_order = {kind: [c.name for c in insts] for kind, insts in groups.items()}
+
+        # registers and memories
+        reg_cells = [c for c in mod.cells.values() if c.type in ("$dff", "$adff")]
+        for c in reg_cells:
+            self.register(c)
+        for c in mod.cells.values():
+            if c.type == "$mem_v2":
+                self.memory(c, clk_bit)
+            elif c.type == "$mem":
+                raise Unsupported(f"{_where(c)}: run `memory_collect` (expected $mem_v2)")
+
+        # combinational cells: claim outputs first, fill arguments after
+        for c in mod.cells.values():
+            if not c.internal or c.type in ("$dff", "$adff", "$mem_v2") or c.type in IGNORED:
+                continue
+            if c.type in ALIASES:
+                self.alias_cell(c)
+                continue
+            known = (c.type in UNARY or c.type in BINARY or c.type in SHIFTS or c.type in REDUCE
+                     or c.type in LOGIC2 or c.type in DIVMOD or c.type in OTHER)
+            if not known:
+                raise Unsupported(f"{_where(c)}: cell kind {c.type} is not modelled")
+            name = self.fresh_wire()
+            y = c.connections["Y"]
+            self.drive(y, Ref("w", name), _where(c))
+            self.pending.append((name, c))
+
+        # the clock is not data
+        if clk_bit is not None:
+            for c in mod.cells.values():
+                if not c.internal:
+                    continue  # blackbox pins: handled above
+                for port, bits in c.connections.items():
+                    if clk_bit in bits and not (port == "CLK" or (c.type == "$mem_v2" and port in ("WR_CLK", "RD_CLK"))):
+                        if c.port_directions.get(port, "input") == "input":
+                            raise Unsupported(f"the clock is used as data by {_where(c)} port {port}")
+            for p in mod.ports.values():
+                if p.direction == "output" and clk_bit in p.bits:
+                    raise Unsupported(f"the clock drives output {p.name}")
+
+        for name, c in self.pending:
+            self.comb(name, c)
+        for fill in self.deferred:
+            fill()
+
+        # outputs
+        for p in mod.ports.values():
+            if p.direction == "output":
+                sig = Signal(self.out_names.fresh(p.name), p.width, p.name)
+                self.outputs.append((sig, self.bus(p.bits, f"output {p.name}")))
+        for name, origin, bits in self.bb_outputs:
+            sig = Signal(self.out_names.fresh(name), len(bits), origin)
+            self.outputs.append((sig, self.bus(bits, f"blackbox input {origin}")))
+
+        self.assumptions.insert(0, "one clock edge per step; inputs change only just after an edge")
+        return Model(self.name, mod.name, self.net.digest, self.net.script, self.clock_name,
+                     self.inputs, self.outputs, self.states, self.memories, self.order(),
+                     self.xsites, self.assumptions, polarity == {0}, self.blackbox_order)
+
+    def register(self, c: Cell) -> None:
+        q, width = c.connections["Q"], c.param("WIDTH")
+        origin = self.public_name(q) or c.name
+        name = self.st_names.fresh(origin)
+        init = self.init_of(q, origin)
+        var = StateVar(name, width, origin, init)
+        self.states.append(var)
+        if c.type == "$dff":
+            self.drive(q, Ref("s", name), _where(c))
+            def fill(c=c, var=var):
+                nxt = self.fresh_wire("n")
+                self.node(nxt, var.width, "bus", [self.bus(c.connections["D"], _where(c) + " D")], _where(c))
+                var.next = nxt
+        else:
+            eff = self.names.fresh(f"q_{name}")
+            self.drive(q, Ref("w", eff), _where(c))
+            pol = bool(c.param("ARST_POLARITY"))
+            rv = _bits_value(c.parameters["ARST_VALUE"], f"{_where(c)} ARST_VALUE", self.xsites)
+            def fill(c=c, var=var, eff=eff, pol=pol, rv=rv):
+                rst = self.bus(c.connections["ARST"], _where(c) + " ARST")
+                self.node(eff, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv),
+                                                   [Piece(var.width, Ref("s", var.name), 0)]], _where(c))
+                nxt = self.fresh_wire("n")
+                self.node(nxt, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv),
+                                                   self.bus(c.connections["D"], _where(c) + " D")], _where(c))
+                var.next = nxt
+        self.deferred.append(fill)
+
+    def init_of(self, q, origin: str) -> int:
+        raw = self.net_attr(q, "init")
+        if raw is None:
+            return 0
+        return _bits_value(str(raw), f"init of {origin}", self.xsites)
+
+    def net_attr(self, bits, attr: str):
+        for name, nbits in self.mod.netnames.items():
+            if tuple(nbits) == tuple(bits) and attr in self.mod.net_attributes.get(name, {}):
+                return self.mod.net_attributes[name][attr]
+        return None
+
+    def memory(self, c: Cell, clk_bit) -> None:
+        p = c.param
+        size, width, offset, abits = p("SIZE"), p("WIDTH"), p("OFFSET"), p("ABITS")
+        origin = c.parameters.get("MEMID", c.name).lstrip("\\")
+        name = self.st_names.fresh(origin)
+        init_text = str(c.parameters.get("INIT", ""))
+        words = [0] * size
+        if init_text and set(init_text) != {"x"}:
+            if any(ch not in "01" for ch in init_text):
+                self.xsites.append(f"memory {origin}: undefined INIT bits taken as 0")
+            bits = "".join("1" if ch == "1" else "0" for ch in init_text)
+            value = int(bits, 2)
+            words = [(value >> (k * width)) & ((1 << width) - 1) for k in range(size)]
+        mem = Memory(name, origin, size, width, offset, words)
+        self.memories.append(mem)
+        n_rd, n_wr = p("RD_PORTS"), p("WR_PORTS")
+        conn = c.connections
+        rd_data = conn["RD_DATA"]
+        sync_reads = []
+        for k in range(n_rd):
+            data = rd_data[k * width:(k + 1) * width]
+            if (p("RD_CLK_ENABLE") >> k) & 1:
+                if conn["RD_CLK"][k] != clk_bit or (p("RD_CLK_POLARITY") >> k) & 1 != self.edge:
+                    raise Unsupported(f"{_where(c)}: read port {k} on another clock or edge")
+                word = lambda param: _bits_value(
+                    str(c.parameters[param])[::-1][k * width:(k + 1) * width][::-1] or "0",
+                    f"{origin} read port {k} {param}", self.xsites)
+                reg = StateVar(self.st_names.fresh(f"{name}_rd{k}"), width, f"{origin} read port {k}",
+                               word("RD_INIT_VALUE"))
+                self.states.append(reg)
+                arst = conn["RD_ARST"][k] != "0"
+                if arst:  # visible value while reset is asserted: like a $adff
+                    eff = self.names.fresh(f"q_{reg.name}")
+                    self.drive(data, Ref("w", eff), f"{_where(c)} read port {k}")
+                else:
+                    eff = None
+                    self.drive(data, Ref("s", reg.name), f"{_where(c)} read port {k}")
+                sync_reads.append((k, reg, eff, word("RD_ARST_VALUE"), word("RD_SRST_VALUE"),
+                                   bool((p("RD_CE_OVER_SRST") >> k) & 1)))
+            else:
+                w = self.fresh_wire("rd")
+                self.drive(data, Ref("w", w), f"{_where(c)} read port {k}")
+                def fill_async(k=k, w=w):
+                    addr = self.bus(conn["RD_ADDR"][k * abits:(k + 1) * abits], f"{origin} read addr {k}")
+                    self.node(w, width, "memRead", [Ref("s", name), offset, addr], _where(c))
+                self.deferred.append(fill_async)
+                self.xsites.append(f"memory {origin} read port {k}: out-of-range address reads 0")
+        for j in range(n_wr):
+            if not (p("WR_CLK_ENABLE") >> j) & 1:
+                raise Unsupported(f"{_where(c)}: asynchronous write port {j}")
+            if conn["WR_CLK"][j] != clk_bit or (p("WR_CLK_POLARITY") >> j) & 1 != self.edge:
+                raise Unsupported(f"{_where(c)}: write port {j} on another clock or edge")
+        if n_wr > 1:
+            self.xsites.append(f"memory {origin}: colliding writes resolve in port order (later wins)")
+
+        def fill(mem=mem):
+            cur: Ref | str = Ref("s", name)
+            after: list = []
+            for j in range(n_wr):
+                nxt = self.fresh_wire("m")
+                sl = lambda bits, w: bits[j * w:(j + 1) * w]
+                self.node(nxt, 0, "memWrite", [cur, offset,
+                                               self.bus(sl(conn["WR_ADDR"], abits), f"{origin} write addr {j}"),
+                                               self.bus(sl(conn["WR_DATA"], width), f"{origin} write data {j}"),
+                                               self.bus(sl(conn["WR_EN"], width), f"{origin} write enable {j}")],
+                          _where(c))
+                cur = Ref("w", nxt)
+                after.append(cur)
+            mem.next = cur.name if isinstance(cur, Ref) and cur.space == "w" else None
+            tmask = p("RD_TRANSPARENCY_MASK")
+            for k, reg, eff, arv, srv, ce_over in sync_reads:
+                trans = [(tmask >> (k * n_wr + j)) & 1 for j in range(n_wr)]
+                last = sum(trans) - 1
+                if trans != [1] * (last + 1) + [0] * (n_wr - last - 1):
+                    raise Unsupported(f"{_where(c)}: read port {k} transparent to a non-prefix of write ports")
+                src = after[last] if last >= 0 else Ref("s", name)
+                if not all(trans) and n_wr:
+                    self.xsites.append(f"memory {origin} read port {k}: read-during-write returns old data")
+                addr = self.bus(conn["RD_ADDR"][k * abits:(k + 1) * abits], f"{origin} read addr {k}")
+                en = self.bus(conn["RD_EN"][k:k + 1], f"{origin} read enable {k}")
+                rd = self.fresh_wire("r")
+                self.node(rd, width, "memRead", [src, offset, addr], _where(c))
+                held = Ref("w", eff) if eff else Ref("s", reg.name)
+                nxt = self.fresh_wire("n")
+                self.node(nxt, width, "mux", [[Piece(width, held, 0)],
+                                              [Piece(width, Ref("w", rd), 0)], en], _where(c))
+                if conn["RD_SRST"][k] != "0":
+                    srst = self.bus(conn["RD_SRST"][k:k + 1], f"{origin} read srst {k}")
+                    if ce_over:  # the enable gates the reset
+                        gated = self.fresh_wire("g")
+                        self.node(gated, 1, "and", [False, 1, srst, en], _where(c))
+                        srst = [Piece(1, Ref("w", gated), 0)]
+                    after_srst = self.fresh_wire("n")
+                    self.node(after_srst, width, "mux", [[Piece(width, Ref("w", nxt), 0)],
+                                                         [Piece(width, None, 0, srv)], srst], _where(c))
+                    nxt = after_srst
+                if eff:
+                    rst = self.bus(conn["RD_ARST"][k:k + 1], f"{origin} read arst {k}")
+                    self.node(eff, width, "arst", [True, rst, Piece(width, None, 0, arv),
+                                                   [Piece(width, Ref("s", reg.name), 0)]], _where(c))
+                    after_arst = self.fresh_wire("n")
+                    self.node(after_arst, width, "arst", [True, rst, Piece(width, None, 0, arv),
+                                                          [Piece(width, Ref("w", nxt), 0)]], _where(c))
+                    nxt = after_arst
+                reg.next = nxt
+        self.deferred.append(fill)
+
+    def alias_cell(self, c: Cell) -> None:
+        y = c.connections["Y"]
+        if c.type == "$concat":
+            src = c.connections["A"] + c.connections["B"]
+        else:
+            off = c.param("OFFSET")
+            src = c.connections["A"][off:off + len(y)]
+        if len(src) != len(y):
+            raise ASIClibError(f"{_where(c)}: width mismatch")
+        for yb, sb in zip(y, src):
+            if isinstance(yb, str) or yb in self.driver or yb in self.alias:
+                raise ASIClibError(f"net bit {yb} has more than one driver ({_where(c)})")
+            self.alias[yb] = sb
+
+    def comb(self, name: str, c: Cell) -> None:
+        t, w, conn = c.type, _where(c), c.connections
+        y = len(conn["Y"])
+        A = lambda: self.bus(conn["A"], w + " A")
+        B = lambda: self.bus(conn["B"], w + " B")
+        S = lambda: self.bus(conn["S"], w + " S")
+        sa = bool(c.param("A_SIGNED")) if "A_SIGNED" in c.parameters else False
+        sb = bool(c.param("B_SIGNED")) if "B_SIGNED" in c.parameters else False
+        if t in UNARY:
+            self.node(name, y, UNARY[t], [sa, y, A()], w)
+        elif t in BINARY:
+            if sa != sb:
+                raise Unsupported(f"{w}: A_SIGNED != B_SIGNED")
+            self.node(name, y, BINARY[t], [sa, y, A(), B()], w)
+        elif t in DIVMOD:
+            if sa != sb:
+                raise Unsupported(f"{w}: A_SIGNED != B_SIGNED")
+            self.xsites.append(f"{w}: by zero gives " + ("0" if "div" in t else "A"))
+            self.node(name, y, DIVMOD[t], [sa, y, A(), B()], w)
+        elif t == "$pow":
+            self.xsites.append(f"{w}: 0 to a negative power gives 0")
+            self.node(name, y, "pow", [sa, sb, y, A(), B()], w)
+        elif t == "$lut":
+            table = _bits_value(str(c.parameters["LUT"]), f"{w} LUT", self.xsites)
+            self.node(name, y, "lut", [y, table, A()], w)
+        elif t == "$sop":
+            table = _bits_value(str(c.parameters["TABLE"]), f"{w} TABLE", self.xsites)
+            self.node(name, y, "sop", [y, c.param("WIDTH"), c.param("DEPTH"), table, A()], w)
+        elif t in SHIFTS:
+            self.node(name, y, SHIFTS[t], [sa, y, A(), B()], w)
+        elif t == "$shift":
+            self.node(name, y, "shift", [sa, sb, y, A(), B()], w)
+        elif t == "$shiftx":
+            self.xsites.append(f"{w}: bits shifted in from outside A are 0")
+            self.node(name, y, "shiftx", [sb, y, A(), B()], w)
+        elif t in REDUCE:
+            self.node(name, y, REDUCE[t], [y, A()], w)
+        elif t in LOGIC2:
+            self.node(name, y, LOGIC2[t], [y, A(), B()], w)
+        elif t == "$mux":
+            self.node(name, y, "mux", [A(), B(), S()], w)
+        elif t == "$bwmux":
+            self.node(name, y, "bwmux", [A(), B(), S()], w)
+        elif t == "$pmux":
+            self.xsites.append(f"{w}: several select bits set gives the OR of their cases")
+            self.node(name, y, "pmux", [y, A(), B(), S()], w)
+        elif t == "$bmux":
+            self.node(name, y, "bmux", [y, A(), S()], w)
+        elif t == "$demux":
+            self.node(name, y, "demux", [y, A(), S()], w)
+        else:  # pragma: no cover - filtered above
+            raise Unsupported(f"{w}: {t}")
+
+    def order(self) -> list[Node]:
+        """Topological order; a cycle among nodes is a combinational loop."""
+        state = {}
+        out: list[Node] = []
+        for root in self.nodes:
+            if root in state:
+                continue
+            stack = [(root, iter(sorted(self.nodes[root].refs())))]
+            state[root] = 1
+            while stack:
+                name, it = stack[-1]
+                dep = next(it, None)
+                if dep is None:
+                    stack.pop()
+                    state[name] = 2
+                    out.append(self.nodes[name])
+                elif state.get(dep) == 1:
+                    cyc = [n for n, _ in stack]
+                    cyc = cyc[cyc.index(dep):]
+                    raise Unsupported("combinational loop: " + " -> ".join(
+                        self.nodes[n].origin or n for n in cyc))
+                elif dep not in state:
+                    state[dep] = 1
+                    stack.append((dep, iter(sorted(self.nodes[dep].refs()))))
+        return out
+
+
+def model_name(top: str) -> str:
+    return "".join(part[:1].upper() + part[1:] for part in re.split(r"[^A-Za-z0-9]+", top) if part) or "Top"
+
+
+def build(netlist: Netlist, design: Design | None = None, name: str | None = None) -> Model:
+    b = _Builder(netlist, design, name or model_name(netlist.top))
+    return b.build()

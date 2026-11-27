@@ -4,7 +4,8 @@
     asiclib elaborate design.toml -o net.json
     asiclib inventory design.toml [--json]
     asiclib inventory --top T a.v b.v      (no design.toml)
-    asiclib gen design.toml                (M1: emit the Lean model)
+    asiclib gen design.toml -o M.lean      emit the Lean model (and M.manifest.json)
+    asiclib difftest design.toml           the model against iverilog, random stimulus
 """
 
 from __future__ import annotations
@@ -68,8 +69,27 @@ def cmd_inventory(args) -> int:
 
 
 def cmd_gen(args) -> int:
-    raise ASIClibError("`gen` (the Lean model emitter) is milestone M1 and not implemented yet; "
-                       "run `asiclib inventory` to see what it will need to support")
+    from asiclib import emit_lean, ir
+    design = _design(args)
+    model = ir.build(elaborate(design, args.workdir), design, args.name)
+    out = Path(args.output or f"{model.name}.lean")
+    man = out.with_suffix(".manifest.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(emit_lean.emit(model, args.namespace, man.name), encoding="utf-8")
+    man.write_text(emit_lean.manifest_json(model, args.namespace, design.root), encoding="utf-8")
+    print(f"generated {out} ({len(model.inputs)} inputs, {len(model.states)} registers, "
+          f"{len(model.memories)} memories, {len(model.nodes)} nodes, "
+          f"{len(model.xsites)} x-choices); manifest {man}")
+    return 0
+
+
+def cmd_difftest(args) -> int:
+    from asiclib import difftest, ir
+    design = _design(args)
+    model = ir.build(elaborate(design, args.workdir), design)
+    result = difftest.difftest(design, model, args.cycles, args.seed, args.workdir)
+    print(f"difftest {model.top} (seed {args.seed}): {result.render()}")
+    return 0 if result.ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -92,9 +112,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workdir", help="keep Yosys's script and JSON here")
     p.set_defaults(func=cmd_inventory)
 
-    p = sub.add_parser("gen", help="emit the Lean model (M1)")
+    p = sub.add_parser("gen", help="emit the Lean model")
     _add_design_args(p)
+    p.add_argument("-o", "--output", help="the .lean file (default <Name>.lean)")
+    p.add_argument("--name", help="model name (default from the top module)")
+    p.add_argument("--namespace", help="Lean namespace (default Gen.<Name>)")
+    p.add_argument("--workdir", help="keep Yosys's script and JSON here")
     p.set_defaults(func=cmd_gen)
+
+    p = sub.add_parser("difftest", help="compare the generated model with iverilog on random stimulus")
+    _add_design_args(p)
+    p.add_argument("--cycles", type=int, default=500)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--workdir", help="keep the generated testbench, Lean file and Yosys output here")
+    p.set_defaults(func=cmd_difftest)
 
     args = parser.parse_args(argv)
     try:

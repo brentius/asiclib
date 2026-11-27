@@ -1,0 +1,99 @@
+# ASIClib
+
+Certified verification for **any** RTL design, with no formal spec required.
+
+ASIClib turns a Yosys-elaborated netlist into an exact Lean model of the design
+(state, inputs, outputs, one clock step). It then proves things about that model
+in Lean, where the Lean kernel checks every result. Untrusted engines (SAT
+solvers, model checkers, compiled checkers) do the searching. Lean only checks
+what they produce, so the trusted base stays small: the cell semantics, the
+frontend and the Lean kernel.
+
+Most design flows have no formal spec. They have RTL, a few assertions,
+testbenches, standard interfaces and maybe a golden model. So ASIClib does not
+ask for a spec. It proves properties that need no statement of intent, and it
+takes intent from wherever that intent already lives:
+
+| Tier | Property source | Example |
+|---|---|---|
+| 0 | none | RTL ≡ gate-level netlist; revision A ≡ revision B; reset reaches a defined state; memory indices stay in range |
+| 1 | already in the workflow | embedded `assert`/`assume`; standard interfaces on the ports; **a directed test, proved over all its data** |
+| 2 | optional | a reference model; a hand-written spec with refinement |
+
+## Status
+
+**M0 (skeleton), M1 (emitter) and M2 (cell semantics + differential tests) are done.** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
+
+- **Lean library** (`lean/ASIClib/`). Built and kernel-checked. The generic
+  theorems use only `propext` and `Quot.sound`.
+  - `Machine`: any single-clock synchronous design, with trace lemmas.
+  - `Protocol`: a sound bounded protocol checker.
+  - `Scenario`: a directed test becomes a theorem over every value of its data,
+    about the model the check ran on.
+  - `Loop`: the same for closed loops with a reactive peer, such as I2C ACKs or
+    handshakes.
+  - `Refine`: optional refinement. `BoundedRefines`, plus a step `Simulation`
+    that produces one, lets a fast reference model stand in for a slow one.
+  - `Expect`/`Stim`: output predicates and stimulus builders (UART frames,
+    Manchester, clocked buses, open-drain lines, golden waveforms).
+- **Frontend** (`frontend/asiclib/`):
+  - `asiclib doctor`, `asiclib elaborate`, `asiclib inventory`.
+  - The inventory runs the fixed normalising Yosys recipe. It reports what the
+    design is built from (cells, registers, memories, clock domains, blackboxes,
+    formal cells) against the subset the M1/M2 emitter will support.
+  - `asiclib gen` emits the Lean model; `asiclib difftest` compares it with
+    iverilog on random stimulus.
+
+Most of the Lean layer is lifted from the Metronome chip's verification and made
+generic. [docs/HARVEST.md](docs/HARVEST.md) records what came from where, and
+how Metronome becomes a client.
+
+## Quick start
+
+Needs Python ≥ 3.11, Yosys (the OSS CAD Suite) and Lean via elan.
+
+```text
+asiclib doctor                                   # or: python -m asiclib doctor
+asiclib inventory examples/uart_tx/design.toml
+asiclib inventory --top my_top -I rtl rtl/*.v    # without a design.toml
+lake build                                       # the Lean library and smoke tests
+python -m pytest                                 # frontend tests
+```
+
+Run from a checkout without installing: `PYTHONPATH=frontend python -m asiclib …`,
+or install with `pip install -e .`.
+
+### What a test-turned-theorem looks like
+
+From [lean/ASIClibTest/UartToy.lean](lean/ASIClibTest/UartToy.lean). The model is
+hand-written there until M1 generates one from RTL:
+
+```lean
+def sc : Scenario (Fin 256) In Bool where
+  params := List.finRange 256
+  pre := Stim.hold 2 idle
+  body b := [⟨true, BitVec.ofNat 8 b.val⟩]
+  idle := idle
+  N := 50
+  okL b := Expect.asyncFrame (fun l => if l then 1 else 0) 1 0 8 (Expect.uartLevels 8 b.val)
+    [List.replicate 10 4]
+
+theorem tx_frames : ∀ b ∈ sc.params, sc.okL b (sc.trace tx.toMachine init b) = true :=
+  sc.holds tx.toMachine init (by native_decide)
+```
+
+## Layout
+
+```text
+lean/ASIClib/        the library (generic theorems; no native_decide)
+lean/ASIClibTest/    smoke tests and examples (instances use native_decide)
+frontend/asiclib/    Python: config, Yosys driver, netlist IR, inventory, CLI
+frontend/tests/      pytest
+examples/            designs with a design.toml
+clients/metronome/   the Metronome adapter (built against a Metronome checkout)
+docs/                plan, harvest log
+```
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

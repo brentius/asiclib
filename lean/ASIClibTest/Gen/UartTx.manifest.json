@@ -1,0 +1,32 @@
+{
+  "generator": "asiclib 0.1.0",
+  "top": "uart_tx",
+  "namespace": "Gen.UartTx",
+  "source_sha256": "31f7f8438d2ff1a731a0445b8a17f40aec289d76cefd6326c156a45f7020e44d",
+  "yosys_script": "read_verilog -sv \"rtl/uart_tx.v\"\nhierarchy -check -top uart_tx\nproc\nflatten -noscopeinfo\nopt_expr\nopt_clean\nmemory -nomap\ndffunmap\nopt_clean\n",
+  "clock": "clk",
+  "names": {
+    "inputs": {
+      "rst_n": "rst_n",
+      "start": "start",
+      "data": "data"
+    },
+    "outputs": {
+      "tx": "tx",
+      "busy": "busy"
+    },
+    "state": {
+      "tx": "tx",
+      "frame": "frame",
+      "left": "left",
+      "tick": "tick"
+    },
+    "memories": {}
+  },
+  "blackbox_instances": {},
+  "x_choices": [],
+  "assumptions": [
+    "one clock edge per step; inputs change only just after an edge"
+  ],
+  "nodes": 27
+}

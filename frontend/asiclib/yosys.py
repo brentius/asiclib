@@ -65,7 +65,7 @@ def elaborate(design: Design, workdir: str | Path | None = None) -> Netlist:
     """Run Yosys on `design` and return the parsed netlist."""
     yosys = tools.require("yosys")
     with tempfile.TemporaryDirectory(prefix="asiclib-") as tmp:
-        work = Path(workdir) if workdir else Path(tmp)
+        work = (Path(workdir) if workdir else Path(tmp)).resolve()
         work.mkdir(parents=True, exist_ok=True)
         out_json = work / "design.json"
         text = script(design, out_json)

@@ -103,5 +103,16 @@ def test_inventory_flags(tmp_path):
 @needs_yosys
 def test_cli_inventory(capsys):
     assert main(["inventory", str(UART)]) == 0
-    assert "ready for M1" in capsys.readouterr().out
-    assert main(["gen", str(UART)]) == 2
+    assert "ready: every cell kind is modelled" in capsys.readouterr().out
+
+
+
+@needs_yosys
+def test_checked_in_model_is_fresh(tmp_path):
+    """`lean/ASIClibTest/Gen/UartTx.lean` is exactly what `asiclib gen` emits."""
+    out = tmp_path / "UartTx.lean"
+    assert main(["gen", str(UART), "-o", str(out)]) == 0
+    checked = Path(__file__).resolve().parents[2] / "lean" / "ASIClibTest" / "Gen"
+    assert out.read_text(encoding="utf-8") == (checked / "UartTx.lean").read_text(encoding="utf-8")
+    man = out.with_suffix(".manifest.json")
+    assert man.read_text(encoding="utf-8") == (checked / "UartTx.manifest.json").read_text(encoding="utf-8")
