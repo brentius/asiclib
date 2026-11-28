@@ -5,8 +5,8 @@ so a generated model always names the exact netlist it came from:
 
 * `read_verilog -sv` with the design's include directories and defines;
 * `blackbox` for modules modelled only by a contract;
-* `hierarchy -check -top`; `keep_hierarchy` on cut modules and their
-  parameterised copies; `proc` (processes to netlist cells);
+* `hierarchy -check -top`; `keep_hierarchy` cleared everywhere, then set on
+  the cut modules and their parameterised copies; `proc`;
 * `memory -nomap` (memories stay word-level `$mem_v2` cells, not flip-flops),
   *before* flattening, so a memory never absorbs a register from another
   module: the flat and the cut netlists then have the same registers (M3);
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 import tempfile
 
@@ -37,16 +38,46 @@ def _q(value: str | Path) -> str:
     return f'"{text}"'
 
 
+def _bare(value: str | Path) -> str:
+    """A path for a flag Yosys does not unquote (`-I`): no quotes, so no spaces."""
+    text = str(value).replace("\\", "/")
+    if any(c in text for c in ' "'):
+        raise ASIClibError(f"include directory {text!r} contains a space or quote; Yosys cannot take it")
+    return text
+
+
+def _defined_modules(design: Design) -> set[str]:
+    names = set()
+    for source in design.sources:
+        try:
+            text = source.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        names |= set(re.findall(r"^\s*module\s+([A-Za-z_][A-Za-z0-9_$]*)", text, re.M))
+    return names
+
+
 def script(design: Design, out_json: Path) -> str:
     """The Yosys script for `design`."""
     lines = []
-    flags = " ".join([f"-I {_q(d)}" for d in design.include_dirs] +
+    flags = " ".join([f"-I{_bare(d)}" for d in design.include_dirs] +
                      [f"-D{k}={v}" if v != "" else f"-D{k}" for k, v in design.defines.items()])
+    if not design.synthesis:
+        flags = ("-nosynthesis " + flags).strip()
     for source in design.sources:
         lines.append(f"read_verilog -sv {flags} {_q(source)}".replace("  ", " "))
+    defined = _defined_modules(design)
+    for module, pins in design.clock_gates.items():
+        if module in defined:  # a behavioural model: replaced by its cycle-level meaning
+            lines.append(f"blackbox {module}")
+        else:  # a library cell: declare its pins
+            ports = [f"input {p}" for p in [pins["clock"]] + pins["enable"]] + [f"output {pins['gated']}"]
+            lines += ["read_verilog -lib <<EOT", f"module {module}({', '.join(ports)}); endmodule", "EOT"]
     for module in design.blackboxes:
         lines.append(f"blackbox {module}")
     lines.append(f"hierarchy -check -top {design.top}")
+    # only the declared cuts keep their hierarchy (RTL may carry its own `keep_hierarchy`)
+    lines.append("setattr -mod -unset keep_hierarchy *")
     # a parameterised instance's module is a copy named `$paramod\<module>\<params>`
     for module in design.cuts:
         lines.append(f"setattr -mod -set keep_hierarchy 1 {module} $paramod\\{module}\\*")

@@ -3,7 +3,7 @@
   "top": "guarded_acc",
   "namespace": "Gen.GuardedAcc",
   "source_sha256": "10ddfae45ebb534dc8b4d8c920f43b7f94d7f6eaf75f98a7adffe72bdd7e88ff",
-  "yosys_script": "read_verilog -sv \"rtl/guarded_acc.v\"\nhierarchy -check -top guarded_acc\nproc\nmemory -nomap\nflatten -noscopeinfo\nopt_expr\nopt_clean\ndffunmap\nopt_clean\n",
+  "yosys_script": "read_verilog -sv \"rtl/guarded_acc.v\"\nhierarchy -check -top guarded_acc\nsetattr -mod -unset keep_hierarchy *\nproc\nmemory -nomap\nflatten -noscopeinfo\nopt_expr\nopt_clean\ndffunmap\nopt_clean\n",
   "clock": "clk",
   "names": {
     "inputs": {

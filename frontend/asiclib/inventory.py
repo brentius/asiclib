@@ -92,19 +92,27 @@ class ModuleReport:
     issues: list[str] = field(default_factory=list)
 
 
-def _module_report(netlist: Netlist, module: Module) -> ModuleReport:
+def _module_report(netlist: Netlist, module: Module, gates: dict | None = None) -> ModuleReport:
     cells = Counter(cell.type for cell in module.cells.values())
+    gates = gates or {}
+    # a gated clock is its gate's input clock, with an enable (M6)
+    root = {}
+    for cell in module.cells.values():
+        spec = gates.get(cell.type)
+        if spec and spec["gated"] in cell.connections and spec["clock"] in cell.connections:
+            root[cell.connections[spec["gated"]]] = cell.connections[spec["clock"]]
     clocks, resets = [], []
     register_bits = registers = 0
     memories = []
     instances = {}
     issues = []
     for cell in module.cells.values():
-        kind = classify(cell.type)
+        kind = "instance" if cell.type in netlist.modules else classify(cell.type)
         if kind == "register":
             registers += 1
             register_bits += len(cell.connections.get("Q", ()))
-            clock = (cell.connections.get("CLK"), cell.param("CLK_POLARITY"))
+            clk = cell.connections.get("CLK")
+            clock = (root.get(clk, clk), cell.param("CLK_POLARITY"))
             if clock not in clocks:
                 clocks.append(clock)
             if cell.type == "$adff":
@@ -190,8 +198,10 @@ class Inventory:
         return "\n".join(lines)
 
 
-def inventory(netlist: Netlist) -> Inventory:
-    """Report the top module and every non-blackbox module it still instantiates."""
+def inventory(netlist: Netlist, design=None) -> Inventory:
+    """Report the top module and every non-blackbox module it still instantiates.
+    With `design`, its clock gates count as such (not as blackboxes)."""
+    gates = design.clock_gates if design is not None else {}
     seen, order = set(), []
 
     def visit(name: str) -> None:
@@ -205,8 +215,8 @@ def inventory(netlist: Netlist) -> Inventory:
                 visit(cell.type)
 
     visit(netlist.top)
-    reports = [_module_report(netlist, m) for m in order if not m.blackbox]
-    blackboxes = {m.name for m in order if m.blackbox}
+    reports = [_module_report(netlist, m, gates) for m in order if not m.blackbox]
+    blackboxes = {m.name for m in order if m.blackbox} - set(gates)
     for report in reports:
         counts = Counter(t for t in report.instances.values() if t in blackboxes)
         report.issues = sorted(set(report.issues) | {

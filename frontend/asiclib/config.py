@@ -5,6 +5,7 @@
 name = "counter"
 top = "counter"
 sources = ["rtl/*.v"]          # globs, relative to this file
+synthesis = true                # define SYNTHESIS (Yosys's default); false: the simulation view
 include_dirs = ["rtl"]
 defines = { WIDTH = "8" }
 
@@ -20,6 +21,9 @@ modules = []                    # module names kept as separate Lean models (M3)
 
 [blackboxes]
 modules = []                    # modules modelled only by a declared contract
+
+[clock_gates]                   # integrated clock gates (M6): GCLK = CLK gated by the enables
+ICGx1_ASAP7_75t_R = { clock = "CLK", enable = ["ENA", "SE"], gated = "GCLK" }
 
 [netlist]                       # a gate-level netlist of the same design (M5)
 sources = ["gl/top.v"]
@@ -53,6 +57,8 @@ class Design:
     netlist: list[Path] = field(default_factory=list)
     liberty: list[Path] = field(default_factory=list)
     netlist_top: str | None = None
+    synthesis: bool = True
+    clock_gates: dict[str, dict] = field(default_factory=dict)
 
 
 def _expand(root: Path, patterns: list[str]) -> list[Path]:
@@ -80,7 +86,7 @@ def load(path: str | Path) -> Design:
     design = data.get("design")
     if not isinstance(design, dict) or "top" not in design or "sources" not in design:
         raise ASIClibError(f"{path}: [design] needs `top` and `sources`")
-    known = {"design", "clock", "reset", "cuts", "blackboxes", "netlist"}
+    known = {"design", "clock", "reset", "cuts", "blackboxes", "netlist", "clock_gates"}
     unknown = set(data) - known
     if unknown:
         raise ASIClibError(f"{path}: unknown sections {sorted(unknown)}")
@@ -99,7 +105,20 @@ def load(path: str | Path) -> Design:
         netlist=_expand(root, list(data.get("netlist", {}).get("sources", []))),
         liberty=_expand(root, list(data.get("netlist", {}).get("liberty", []))),
         netlist_top=data.get("netlist", {}).get("top"),
+        synthesis=bool(design.get("synthesis", True)),
+        clock_gates=_clock_gates(path, data.get("clock_gates", {})),
     )
+
+
+def _clock_gates(path: Path, raw: dict) -> dict[str, dict]:
+    out = {}
+    for name, spec in raw.items():
+        if not isinstance(spec, dict) or not {"clock", "enable", "gated"} <= set(spec):
+            raise ASIClibError(f"{path}: [clock_gates] {name} needs `clock`, `enable` and `gated` pins")
+        en = spec["enable"]
+        out[name] = {"clock": str(spec["clock"]), "enable": [en] if isinstance(en, str) else list(en),
+                     "gated": str(spec["gated"])}
+    return out
 
 
 def from_files(top: str, files: list[str | Path], include_dirs: list[str | Path] = ()) -> Design:

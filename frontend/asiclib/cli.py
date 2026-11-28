@@ -65,7 +65,8 @@ def cmd_elaborate(args) -> int:
 
 
 def cmd_inventory(args) -> int:
-    report = inventory(elaborate(_design(args), args.workdir))
+    design = _design(args)
+    report = inventory(elaborate(design, args.workdir), design)
     if args.json:
         print(json.dumps(report.to_json(), indent=2))
     else:

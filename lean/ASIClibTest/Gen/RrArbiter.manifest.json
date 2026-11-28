@@ -3,7 +3,7 @@
   "top": "rr_arbiter",
   "namespace": "Gen.RrArbiter",
   "source_sha256": "b1efab0640434c0686ebef84d4ddef5626c59176c6702148b1e4920af9b3ac7d",
-  "yosys_script": "read_verilog -sv \"rtl/rr_arbiter.v\"\nhierarchy -check -top rr_arbiter\nproc\nmemory -nomap\nflatten -noscopeinfo\nopt_expr\nopt_clean\ndffunmap\nopt_clean\n",
+  "yosys_script": "read_verilog -sv \"rtl/rr_arbiter.v\"\nhierarchy -check -top rr_arbiter\nsetattr -mod -unset keep_hierarchy *\nproc\nmemory -nomap\nflatten -noscopeinfo\nopt_expr\nopt_clean\ndffunmap\nopt_clean\n",
   "clock": "clk",
   "names": {
     "inputs": {

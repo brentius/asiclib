@@ -1,0 +1,17 @@
+# ns_mu (ns-accel repo, branch v4-chain): the v3 core at II = 10, as ORFS builds it.
+# Paths are relative to this file; NS_ACCEL is the sibling checkout.
+[design]
+name = "nsv3_ii10"
+top = "nsv3_top_ii10"
+sources = ["../../../ns-accel/code/rtl/v3/rtl/*.sv", "../../../ns-accel/code/rtl/v3/rtl/gen/*.sv"]
+include_dirs = ["../../../ns-accel/code/rtl/v3/rtl/gen"]
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst"
+active_low = false
+
+[clock_gates]
+ICGx1_ASAP7_75t_R = { clock = "CLK", enable = ["ENA", "SE"], gated = "GCLK" }

@@ -314,14 +314,22 @@ class _Builder:
             if bit in seen:
                 raise ASIClibError(f"combinational loop through $concat/$slice at net bit {bit}")
             return self.resolve(self.alias[bit], seen + (bit,))
-        raise ASIClibError(f"net bit {bit} ({self.netname(bit)}) is undriven")
+        # an undriven net is `x` in Yosys (e.g. the leftover bits of a flip-flop that
+        # `memory_dff` merged into a read port): an x-choice, recorded like the others
+        self.xsites.append(f"net bit {bit} ({self.netname(bit)}) is undriven: taken as 0")
+        return "x"
 
     def netname(self, bit: int) -> str:
-        best = None
-        for name, bits in self.mod.netnames.items():
-            if bit in bits and (best is None or (best.startswith("$") and not name.startswith("$"))):
-                best = f"{name}[{bits.index(bit)}]" if len(bits) > 1 else name
-        return best or f"bit {bit}"
+        """A readable name for a net bit (for messages), public names preferred."""
+        if getattr(self, "_bit_names", None) is None:
+            index: dict = {}
+            for name, bits in self.mod.netnames.items():
+                for k, b in enumerate(bits):
+                    if isinstance(b, int) and (b not in index or (index[b].startswith("$")
+                                                                  and not name.startswith("$"))):
+                        index[b] = f"{name}[{k}]" if len(bits) > 1 else name
+            self._bit_names = index
+        return self._bit_names.get(bit, f"bit {bit}")
 
     def bus(self, bits, what: str) -> Bus:
         pieces: list[Piece] = []
@@ -359,19 +367,25 @@ class _Builder:
 
     # -- structure ------------------------------------------------------------
 
+    def _by_bits(self) -> dict:
+        """Net names by their exact bit tuple, public names first (built once)."""
+        if getattr(self, "_names_by_bits", None) is None:
+            index: dict[tuple, list[str]] = {}
+            for name, nbits in sorted(self.mod.netnames.items(), key=lambda kv: kv[0].startswith("$")):
+                index.setdefault(tuple(nbits), []).append(name)
+            self._names_by_bits = index
+        return self._names_by_bits
+
     def public_name(self, bits) -> str | None:
-        bits = tuple(bits)
-        for name, nbits in sorted(self.mod.netnames.items(), key=lambda kv: kv[0].startswith("$")):
-            if nbits == bits:
-                return None if name.startswith("$") else name
-        return None
+        names = self._by_bits().get(tuple(bits))
+        return None if not names or names[0].startswith("$") else names[0]
 
     def clock(self) -> int | None:
         """The one clock net: from the design, or the unique net on every clock pin."""
         found = set()
         for c in self.mod.cells.values():
             if c.type in ("$dff", "$adff"):
-                found.add(c.connections["CLK"][0])
+                found.add(self.root_clock(c.connections["CLK"][0]))
             elif c.type in self.cuts:
                 sub = self.cuts[c.type]
                 if sub.clock is not None:
@@ -413,8 +427,12 @@ class _Builder:
                     raise Unsupported(f"instance {c.name} of {c.type} was not flattened "
                                       f"(only cut modules and declared blackboxes may remain)")
                 self.cuts[c.type] = self.cut_model(target)
+        self.collect_gates()
         clk_bit = self.clock()
         self._clk_bit = clk_bit
+        for gbit, (root, _, gname) in self.gates.items():
+            if root != clk_bit:
+                raise Unsupported(f"clock gate {gname} is not on the clock")
         self.clock_name = None
         polarity = set()  # every clocked element, registers and memory ports alike
         for c in mod.cells.values():
@@ -451,7 +469,7 @@ class _Builder:
         clocked_bbs: set[str] = set()
         groups: dict[str, list[Cell]] = defaultdict(list)
         for c in mod.cells.values():
-            if c.internal or c.type in self.cuts:
+            if c.internal or c.type in self.cuts or c.name in self.gate_cells:
                 continue
             target = self.net.modules.get(c.type)
             if target is None or not target.blackbox:
@@ -528,7 +546,7 @@ class _Builder:
                             raise Unsupported(f"the clock is used as data by instance {c.name} port {port}")
                     continue
                 if not c.internal:
-                    continue  # blackbox pins: handled above
+                    continue  # blackbox and clock gate pins: handled above
                 for port, bits in c.connections.items():
                     if clk_bit in bits and not (port == "CLK" or (c.type == "$mem_v2" and port in ("WR_CLK", "RD_CLK"))
                                                 or (c.type in CHECKS and port == "TRG")):
@@ -537,6 +555,16 @@ class _Builder:
             for p in mod.ports.values():
                 if p.direction == "output" and clk_bit in p.bits:
                     raise Unsupported(f"the clock drives output {p.name}")
+        for gbit, (_, _, gname) in self.gates.items():
+            for p in mod.ports.values():
+                if p.direction == "output" and gbit in p.bits:
+                    raise Unsupported(f"the gated clock of {gname} drives output {p.name}")
+            for c in mod.cells.values():
+                for port, bits in c.connections.items():
+                    if gbit in bits and not (c.type in ("$dff", "$adff") and port == "CLK") \
+                            and c.port_directions.get(port, "input") == "input":
+                        raise Unsupported(f"the gated clock of {gname} is used by {_where(c)} port {port} "
+                                          f"(only flip-flop clocks are modelled)")
 
         for name, c in self.pending:
             self.comb(name, c)
@@ -654,11 +682,25 @@ class _Builder:
         init = self.init_of(q, origin)
         var = StateVar(name, width, origin, init, cell=c.name, q_bits=tuple(q))
         self.states.append(var)
+        gate = self.gates.get(c.connections["CLK"][0])
+        if gate and not c.param("CLK_POLARITY"):
+            raise Unsupported(f"{_where(c)}: a falling-edge flip-flop on the gated clock of {gate[2]}")
+
+        def data(c=c, var=var, gate=gate) -> Bus:
+            """D, or (on a gated clock) D when the gate's enable is high, else the stored value."""
+            d = self.bus(c.connections["D"], _where(c) + " D")
+            if not gate:
+                return d
+            w = self.fresh_wire("ce")
+            self.node(w, var.width, "mux", [[Piece(var.width, Ref("s", var.name), 0)], d,
+                                            self.gate_enable(c.connections["CLK"][0])], _where(c))
+            return [Piece(var.width, Ref("w", w), 0)]
+
         if c.type == "$dff":
             self.drive(q, Ref("s", name), _where(c))
             def fill(c=c, var=var):
                 nxt = self.fresh_wire("n")
-                self.node(nxt, var.width, "bus", [self.bus(c.connections["D"], _where(c) + " D")], _where(c))
+                self.node(nxt, var.width, "bus", [data()], _where(c))
                 var.next = nxt
         else:
             eff = self.names.fresh(f"q_{name}")
@@ -670,10 +712,55 @@ class _Builder:
                 self.node(eff, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv),
                                                    [Piece(var.width, Ref("s", var.name), 0)]], _where(c))
                 nxt = self.fresh_wire("n")
-                self.node(nxt, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv),
-                                                   self.bus(c.connections["D"], _where(c) + " D")], _where(c))
+                self.node(nxt, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv), data()], _where(c))
                 var.next = nxt
         self.deferred.append(fill)
+
+    # -- clock gates ----------------------------------------------------------------
+
+    def collect_gates(self) -> None:
+        """Instances of the design's clock gates: gated clock bit -> (root clock
+        bit, enable bits, instance). A flip-flop on a gated clock is modelled on
+        the root clock with an enable: a latch-based gate passes an edge exactly
+        when its enable was high during the cycle before it."""
+        self.gates: dict[int, tuple] = {}
+        self.gate_cells: set[str] = set()
+        self.gate_en: dict[int, Bus] = {}
+        specs = self.design.clock_gates if self.design else {}
+        for c in self.mod.cells.values():
+            spec = specs.get(c.type)
+            if spec is None:
+                continue
+            conn = c.connections
+            try:
+                root, gclk = conn[spec["clock"]], conn[spec["gated"]]
+                ens = [conn[e] for e in spec["enable"]]
+            except KeyError as exc:
+                raise Unsupported(f"clock gate {c.name} ({c.type}): pin {exc} is not connected") from exc
+            if len(root) != 1 or len(gclk) != 1 or any(len(e) != 1 for e in ens) or isinstance(gclk[0], str):
+                raise Unsupported(f"clock gate {c.name}: pins must be single bits")
+            if root[0] in self.gates:
+                raise Unsupported(f"clock gate {c.name} gates the gated clock of {self.gates[root[0]][2]}")
+            self.gates[gclk[0]] = (root[0], [e[0] for e in ens], c.name)
+            self.gate_cells.add(c.name)
+            self.assumptions.append(f"clock gate {c.name} ({c.type}): a flip-flop on its gated clock takes D "
+                                    f"on a clock edge iff {' | '.join(spec['enable'])} was high in that cycle")
+
+    def root_clock(self, bit):
+        return self.gates[bit][0] if bit in self.gates else bit
+
+    def gate_enable(self, gbit: int) -> Bus:
+        """The OR of a gate's enables, as a 1-bit bus (one node per gate)."""
+        if gbit not in self.gate_en:
+            root, ens, gname = self.gates[gbit]
+            buses = [self.bus((e,), f"clock gate {gname} enable") for e in ens]
+            acc = buses[0]
+            for b in buses[1:]:
+                w = self.fresh_wire("ge")
+                self.node(w, 1, "or", [False, 1, acc, b], f"clock gate {gname}")
+                acc = [Piece(1, Ref("w", w), 0)]
+            self.gate_en[gbit] = acc
+        return self.gate_en[gbit]
 
     def init_of(self, q, origin: str) -> int:
         raw = self.net_attr(q, "init")
@@ -682,8 +769,8 @@ class _Builder:
         return _bits_value(str(raw), f"init of {origin}", self.xsites)
 
     def net_attr(self, bits, attr: str):
-        for name, nbits in self.mod.netnames.items():
-            if tuple(nbits) == tuple(bits) and attr in self.mod.net_attributes.get(name, {}):
+        for name in self._by_bits().get(tuple(bits), []):
+            if attr in self.mod.net_attributes.get(name, {}):
                 return self.mod.net_attributes[name][attr]
         return None
 

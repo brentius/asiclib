@@ -3,7 +3,7 @@
   "top": "acc_pair",
   "namespace": "Gen.AccPair",
   "source_sha256": "36aa4a1c074427df47795fca7d168e335e8df850405d8ec5caab3b79ebfaf513",
-  "yosys_script": "read_verilog -sv \"rtl/acc_pair.v\"\nhierarchy -check -top acc_pair\nproc\nmemory -nomap\nflatten -noscopeinfo\nopt_expr\nopt_clean\ndffunmap\nopt_clean\n",
+  "yosys_script": "read_verilog -sv \"rtl/acc_pair.v\"\nhierarchy -check -top acc_pair\nsetattr -mod -unset keep_hierarchy *\nproc\nmemory -nomap\nflatten -noscopeinfo\nopt_expr\nopt_clean\ndffunmap\nopt_clean\n",
   "clock": "clk",
   "names": {
     "inputs": {
