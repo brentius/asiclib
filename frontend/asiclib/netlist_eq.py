@@ -24,17 +24,37 @@ must agree (or agree inverted). `generate` then emits that net as a `def` from
 the RTL state (`emit_lean.probe_def`) and `abs` reads it; the step lemma is
 proved by the same `model_reduce`/`cone_eq` path.
 
-`rtl_eq_netlist_from c0` holds for every RTL start state: started in `abs c0`,
-the netlist has the RTL's outputs under every stimulus. When the power-on
-states correspond (no inverted flop with a 0 reset-free init, and each
-expression at the RTL init equals its flop's init), the file also proves
-`rtl_eq_netlist` from the two `init`s.
+Synthesis also breaks the all-states step lemma in two ways that hold only on
+reachable states:
+
+- **Merged duplicate registers.** The RTL has two identical registers (reset
+  synchronisers, say) and synthesis merged each pair into one flop. `abs` maps
+  the merged flop to one copy, but the netlist logic it drives belongs to the
+  other copy. Matching proposes equalities between register bits that hold on
+  the whole value trace (`invariant_candidates`); greedy Houdini with Lean as
+  the oracle keeps the inductive ones, and the emitted proof states every step
+  lemma under `inv s = true` and derives `rtl_eq_netlist` from `init` with
+  `BoundedRefines.ofInv`.
+- **FSM re-encoding.** LibreLane's `FSM_RECODE` turns a binary state into
+  one-hot flops that keep the RTL bit names (`st[0]`, ...), so a name match
+  points at a *decoder* `st == k`, not at bit 0. The value trace rejects the
+  name match and the flop is matched to the decoder; `abs` reads a `def` for
+  `R == k`.
+
+Every proposed match, name matches included, is checked against the value
+trace before Lean (`check_matches`); a wrong state map fails the run.
+
+`rtl_eq_netlist_from c0` holds for every RTL start state satisfying the
+invariant: started in `abs c0`, the netlist has the RTL's outputs under every
+stimulus. When the power-on states correspond (no inverted flop with a 0
+reset-free init, and each expression at the RTL init equals its flop's init),
+the file also proves `rtl_eq_netlist` from the two `init`s.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import re
 import tempfile
@@ -62,6 +82,7 @@ class FlopMatch:
     net: tuple[str, str, int] | None = None  # an RTL wire bit: (space, name, bit)
     defname: str | None = None               # the Lean def computing `net` from the RTL state
     init: int | None = None                  # `net`'s value at the RTL init (before inversion)
+    decoder: tuple[str, int] | None = None   # an RTL register and a value: the flop holds `reg == k`
 
 
 def _names(net: Netlist) -> dict[int, list[tuple[str, int]]]:
@@ -164,22 +185,118 @@ def _net_candidates(model: Model, gnames: dict, rtl_key_bit: dict,
     return out
 
 
+def _flip(bits: str) -> str:
+    return bits.translate(str.maketrans("01", "10"))
+
+
+def _bit_values(rt: list[dict[str, str]], reg: str, bit: int,
+                widths: dict[str, int]) -> list[str]:
+    """One register bit, per cycle, as `"0"`/`"1"` (the trace prints MSB first)."""
+    return [row[reg][widths[reg] - 1 - bit] for row in rt]
+
+
+def _base_name(name: str) -> str:
+    """`u_host.st[3]` -> `u_host.st`: the net a bit name was cut from."""
+    m = re.fullmatch(r"(.*)\[\d+\]", name)
+    return m.group(1) if m else name
+
+
+def _register_names(rtl_names: dict[int, list[tuple[str, int]]], bit_reg: dict[int, str]
+                    ) -> dict[str, str]:
+    """RTL net name -> the register (`State` field) that carries it. Includes the
+    unqualified name, so `u_host.st[3]` reaches `u_host.st` through the scope
+    form too."""
+    out: dict[str, str] = {}
+    for bit, pairs in rtl_names.items():
+        reg = bit_reg.get(bit)
+        if reg is None:
+            continue
+        for name, _ in pairs:
+            out.setdefault(name, reg)
+            out.setdefault(name.rsplit(".", 1)[-1], reg)
+    return out
+
+
+@dataclass
+class Traces:
+    """The RTL state trace, the netlist flop trace and any probed RTL nets, over
+    one random run with resets."""
+    rt: list[dict[str, str]]
+    gt: list[dict[str, str]]
+    probes: dict[str, list[str]] = field(default_factory=dict)
+    skip: int = 3  # power-on states differ (inverted flops); compare after the first reset
+
+
+def _run_traces(rtl: Model, gate: Model, probes: dict[str, tuple[Ref, int]],
+                design: Design, workdir) -> Traces:
+    from asiclib import difftest
+    with tempfile.TemporaryDirectory(prefix="asiclib-sig-") as tmp:
+        work = Path(workdir).resolve() / "signatures" if workdir else Path(tmp)
+        work.mkdir(parents=True, exist_ok=True)
+        rows = difftest.stimulus(rtl, SIG_CYCLES, 1, design.reset, design.reset_active_low)
+        rt, values = difftest.state_probe_trace(rtl, rows, work, probes)
+        gt = difftest.state_trace(gate, rows, work)
+    return Traces(rt, gt, values)
+
+
+def _match_values(m: FlopMatch, tra: Traces, widths: dict[str, int]) -> list[str]:
+    """The RTL-side value of a match, per cycle (before `inverted`). Empty when
+    it is a probed RTL net the run did not print."""
+    if m.decoder is not None:
+        reg, k = m.decoder
+        return ["1" if int(row[reg], 2) == k else "0" for row in tra.rt]
+    if m.net is not None and m.net[0] == "w":
+        return tra.probes.get(m.defname or "") or []
+    if m.net is not None:
+        return _bit_values(tra.rt, m.net[1], m.net[2], widths)
+    return _bit_values(tra.rt, m.reg, m.bit, widths)
+
+
+def _agrees(m: FlopMatch, tra: Traces, widths: dict[str, int]) -> bool:
+    """Whether the match's RTL value equals its flop on every traced cycle. A
+    cheap, fail-closed pre-check: it is exactly the netlist flop's next against
+    the RTL's next once `abs` maps the traced RTL state to the traced netlist
+    state, which holds when every proposed match agrees cycle by cycle."""
+    vals = _match_values(m, tra, widths)
+    if not vals:
+        return True  # a probed net this run did not print: Lean decides
+    if m.inverted:
+        vals = [_flip(v) for v in vals]
+    return all(vals[n] == row[m.field] for n, row in enumerate(tra.gt) if n >= tra.skip)
+
+
 def match_flops(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist,
-                design: Design | None = None, workdir=None) -> list[FlopMatch]:
+                design: Design | None = None, workdir=None,
+                cache: dict | None = None) -> list[FlopMatch]:
+    """Propose one RTL value per netlist flop, fail closed.
+
+    Names propose first (the net on the flop's output, through inverters and
+    buffers, against the RTL nets that carry register bits), then a random run
+    with resets disposes: a name match whose values disagree is unresolved
+    again, like a flop with no name. Unresolved flops are matched to a register
+    bit by its value trace (or its complement), to an input-free RTL net, or to
+    a decoder `R == k` of a register `R` that the name points at (LibreLane's
+    `FSM_RECODE` turns a binary state into one-hot flops that keep the RTL bit
+    names). `cache` keeps the run for the invariant search (`generate`)."""
+    cache = cache if cache is not None else {}
     rtl_names = _names(rtl_net)
     where: dict[tuple[str, int], tuple[str, int]] = {}
     rtl_key_bit: dict[tuple[str, int], int] = {}
+    bit_reg: dict[int, str] = {}
     for bit, pairs in rtl_names.items():
         for name, idx in pairs:
             rtl_key_bit.setdefault((name, idx), bit)
     for v in rtl.states:
         for k, b in enumerate(v.q_bits):
+            bit_reg.setdefault(b, v.name)
             for name, idx in rtl_names.get(b, []):
                 where.setdefault((name, idx), (v.name, k))
+    reg_of_name = _register_names(rtl_names, bit_reg)
+    widths = {v.name: v.width for v in rtl.states}
     gnames = _names(gate_net)
     fanout = _fanout(gate_net)
     names = emit_lean.state_names(gate)
-    out, missing = [], []
+    named, unresolved = [], []
     for v in gate.states:
         if v.width != 1 or len(v.q_bits) != 1:
             raise ASIClibError(f"netlist register {v.name} is {v.width} bits wide; expected 1-bit flops")
@@ -198,46 +315,109 @@ def match_flops(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist,
                     seen.add(y)
                     queue.append((y, inv != neg))
         if found is None:
-            missing.append(v)
+            unresolved.append(v)
             continue
         (reg, bit), inv, via = found
-        out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, bit, inv, via))
-    if missing:
-        if design is None:
-            v = missing[0]
+        named.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, bit, inv, via))
+    if design is None:
+        if unresolved:
+            v = unresolved[0]
             seen = sorted({n for b, _ in _reached(fanout, v.q_bits[0]) for n, _ in gnames.get(b, [])})[:8]
             raise ASIClibError(f"netlist flop {v.cell} ({v.name}) matches no RTL register bit by name "
                                f"(names seen: {seen})")
-        # the register's name is often on the flop instance only (`u.r[3]$_DFF_P_`)
-        hints, net_hints = {}, {}
-        for v in missing:
-            m = re.match(r"(?:\$flatten\\)?(.+?)\$_[A-Z]+_[A-Z0-9]*_", v.cell)
-            if m:
-                for key in _name_forms(m.group(1), 0):
-                    if key in where:
-                        hints[v.name] = where[key]
-                        break
-                else:
-                    net_hints[v.name] = m.group(1)
-        out += _match_by_trace(rtl, gate, rtl_key_bit, gnames, fanout, missing, out, design, workdir,
-                               hints, net_hints)
-    order = {v.name: k for k, v in enumerate(gate.states)}
-    return sorted(out, key=lambda m: order[m.field])  # `State` field order, for the ext lemmas
+        order = {v.name: k for k, v in enumerate(gate.states)}
+        return sorted(named, key=lambda m: order[m.field])  # `State` field order, for the ext lemmas
+    # the value trace decides
+    tra = cache.get("traces")
+    if tra is None:
+        tra = _run_traces(rtl, gate, {}, design, workdir)
+        cache["traces"] = tra
+    kept, failed = [], []
+    for m in named:
+        (kept if _agrees(m, tra, widths) else failed).append(m)
+    # the register's name is often on the flop instance only (`u.r[3]$_DFF_P_`)
+    hints, net_hints = {}, {}
+    for v in unresolved:
+        m = re.match(r"(?:\$flatten\\)?(.+?)\$_[A-Z]+_[A-Z0-9]*_", v.cell)
+        if m:
+            for key in _name_forms(m.group(1), 0):
+                if key in where:
+                    hints[v.name] = where[key]
+                    break
+            else:
+                net_hints[v.name] = m.group(1)
+    out = kept
+    if unresolved or failed:
+        failed_fields = {m.field for m in failed}
+        flops = unresolved + [v for v in gate.states if v.name in failed_fields]
+        out += _match_by_trace(rtl, gate, rtl_key_bit, reg_of_name, gnames, fanout, flops,
+                               design, workdir, hints, net_hints, cache, failed,
+                               {(m.reg, m.bit) for m in kept if m.net is None})
+        tra = cache["traces"]
+    out.sort(key=lambda m: {v.name: k for k, v in enumerate(gate.states)}[m.field])
+    return out
 
 
-def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, gnames: dict, fanout: dict, flops,
-                    named: list[FlopMatch], design: Design, workdir, hints: dict | None = None,
-                    net_hints: dict | None = None) -> list[FlopMatch]:
+def check_matches(matches: list[FlopMatch], rtl: Model, cache: dict) -> list[FlopMatch]:
+    """The proposed matches that disagree with the value trace, which is exactly
+    the netlist flop's next against the RTL's next on the traced states (when
+    every match agrees, `abs` maps each traced RTL state to the traced netlist
+    state). A fail-closed pre-check before Lean: a non-empty result fails the
+    run; a match that is wrong in a way the trace cannot see is still caught by
+    the proof."""
+    tra = (cache or {}).get("traces")
+    if tra is None:
+        return []
+    widths = {v.name: v.width for v in rtl.states}
+    return [m for m in matches if not _agrees(m, tra, widths)]
+
+
+def _decoder_options(vals: list[int], mine: str, flip: str, skip: int) -> list[tuple[int, bool]]:
+    """`(k, inverted)` such that `R == k`, over the traced cycles, is `mine`."""
+    out = []
+    for k in sorted(set(vals)):
+        s = "".join("1" if vals[n] == k else "0" for n in range(skip, len(vals)))
+        if s == mine:
+            out.append((k, False))
+        elif s == flip:
+            out.append((k, True))
+    return out
+
+
+def _search_decoder(reg_vals: dict[str, list[int]], mine: str, flip: str,
+                    skip: int) -> tuple[str, int, bool] | None:
+    """A register `R` and value `k` whose decoder traces exactly like an unnamed
+    flop: `mine` is 1 only where `R` takes `k`."""
+    ones = [n for n, c in enumerate(mine) if c == "1"]
+    if not ones:
+        return None
+    for reg, vals in reg_vals.items():
+        k = vals[ones[0] + skip]
+        if any(vals[n + skip] != k for n in ones[1:]):
+            continue
+        s = "".join("1" if vals[n] == k else "0" for n in range(skip, len(vals)))
+        if s == mine:
+            return reg, k, False
+        if s == flip:
+            return reg, k, True
+    return None
+
+
+def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dict, gnames: dict,
+                    fanout: dict, flops, design: Design, workdir, hints: dict | None = None,
+                    net_hints: dict | None = None, cache: dict | None = None,
+                    named_failed: list[FlopMatch] = (), taken: set | None = None) -> list[FlopMatch]:
     """Flops whose true value has no register name (synthesis stored it inverted
-    and dropped the inverter, or slid a register through a lookup): match each
-    to an RTL register bit, or its complement, or to an input-free RTL wire bit
-    (a function of RTL state), with the same value on every cycle of a random
-    run with resets. A flop whose instance names its register (`hints`) is
-    checked against that bit only, which settles its polarity. This only
-    proposes the map; the proof checks it."""
-    hints = hints or {}
-    net_hints = net_hints or {}
-    from asiclib import difftest
+    and dropped the inverter, slid a register through a lookup, or re-encoded a
+    state machine): match each to an RTL register bit, or its complement, to an
+    input-free RTL wire bit, or to a decoder `R == k` of a register its name
+    points at, with the same value on every cycle of a random run with resets.
+    A name hint from the flop instance (`hints`) is tried first and settles the
+    polarity, but the values still decide: a hint whose values disagree falls
+    through to the other candidates. This only proposes the map; the proof
+    checks it."""
+    hints, net_hints = hints or {}, net_hints or {}
+    cache = cache if cache is not None else {}
     reached = {v.name: _reached(fanout, v.q_bits[0]) for v in flops}
     cands = {v.name: _net_candidates(rtl, gnames, rtl_key_bit, reached[v.name], net_hints.get(v.name))
              for v in flops}
@@ -248,65 +428,114 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, gnames: dict, fa
             if ref[0] == "w" and (ref[1], ref[2]) not in probe_of:
                 probe_of[(ref[1], ref[2])] = f"net_{len(probe_of)}"
     probes = {p: (Ref("w", name), bit) for (name, bit), p in probe_of.items()}
-    with tempfile.TemporaryDirectory(prefix="asiclib-sig-") as tmp:
-        work = Path(workdir).resolve() / "signatures" if workdir else Path(tmp)
-        work.mkdir(parents=True, exist_ok=True)
-        rows = difftest.stimulus(rtl, SIG_CYCLES, 1, design.reset, design.reset_active_low)
-        rt, values = difftest.state_probe_trace(rtl, rows, work, probes)
-        gt = difftest.state_trace(gate, rows, work)
-    skip = 3  # power-on states differ (inverted flops); compare after the first reset
-    sig = {}
+    if probes:
+        tra = _run_traces(rtl, gate, probes, design, workdir)
+        cache["traces"] = tra
+    else:
+        tra = cache["traces"]
+    widths = {v.name: v.width for v in rtl.states}
+    inits = {v.name: v.init for v in rtl.states}
+    skip = tra.skip
+    sig: dict[str, list[tuple[str, int]]] = {}
     for v in rtl.states:
         for k in range(v.width):
-            sig.setdefault("".join(row[v.name][v.width - 1 - k] for row in rt[skip:]), []).append((v.name, k))
-    state_var = {v.name: v for v in rtl.states}
-    taken = {(m.reg, m.bit) for m in named if m.net is None}
+            s = "".join(row[v.name][v.width - 1 - k] for row in tra.rt[skip:])
+            sig.setdefault(s, []).append((v.name, k))
+    reg_vals = {v.name: [int(row[v.name], 2) for row in tra.rt] for v in rtl.states if v.width > 1}
+    failed_via = {m.field: m.via for m in named_failed}
+    taken = set(taken or ())
     names = emit_lean.state_names(gate)
     out = []
     for v in flops:
-        mine = "".join(row[v.name] for row in gt[skip:])
-        flip = mine.translate(str.maketrans("01", "10"))
-        cands_reg = [(r, False) for r in sig.get(mine, [])] + [(r, True) for r in sig.get(flip, [])]
+        mine = "".join(row[v.name] for row in tra.gt[skip:])
+        flip = _flip(mine)
+        # a register's name on the flop instance settles its polarity
         if v.name in hints:
-            hinted = [c for c in cands_reg if c[0] == hints[v.name]]
-            if not hinted:
-                reg, bit = hints[v.name]
-                raise ASIClibError(f"netlist flop {v.cell} ({v.name}) is named after RTL register "
-                                   f"{reg} bit {bit}, but its values over {SIG_CYCLES} random cycles "
-                                   f"are neither that bit's nor its complement's")
-            cands_reg = hinted
-        nets = []
-        for ref, inv, via in cands[v.name]:
-            vals = ([row[ref[1]][state_var[ref[1]].width - 1 - ref[2]] for row in rt]
-                    if ref[0] == "s" else values[probe_of[(ref[1], ref[2])]])
-            if "".join(vals[skip:]) == (flip if inv else mine):
-                nets.append((ref, inv, via, int(vals[0])))
-        if not cands_reg and not nets:
-            if v.name in hints:
-                reg, bit = hints[v.name]
-                raise ASIClibError(f"netlist flop {v.cell} ({v.name}) is named after RTL register "
-                                   f"{reg} bit {bit}, but its values over {SIG_CYCLES} random cycles "
-                                   f"are neither that bit's nor its complement's")
-            seen = sorted({n for b, _ in reached[v.name] for n, _ in gnames.get(b, [])})[:8]
-            raise ASIClibError(f"netlist flop {v.cell} ({v.name}) matches no RTL register bit by name, "
-                               f"nor by its values over {SIG_CYCLES} random cycles"
-                               + (f", nor an input-free RTL net of that name (names seen: {seen})"
-                                  if not cands[v.name] else ""))
-        if cands_reg:
-            cands_reg.sort(key=lambda c: (c[0] in taken, c[1]))  # prefer bits not yet matched, then plain
-            (reg, bit), inv = cands_reg[0]
+            reg, bit = hints[v.name]
+            vals = "".join(_bit_values(tra.rt, reg, bit, widths)[skip:])
+            if vals in (mine, flip):
+                inv = vals == flip
+                taken.add((reg, bit))
+                out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, bit, inv,
+                                     "values over %d cycles" % SIG_CYCLES))
+                continue
+        # a decoder `R == k`, for a register the flop's name points at
+        bases: list[str] = []
+        if v.name in failed_via:
+            bases.append(_base_name(failed_via[v.name]))
+        for bit, _inv in reached[v.name]:
+            for name, _idx in gnames.get(bit, []):
+                bases.append(_base_name(name))
+        if v.name in net_hints:
+            bases.append(_base_name(net_hints[v.name]))
+        decs: list[tuple[str, int, bool]] = []
+        for base in bases:
+            reg = reg_of_name.get(base) or reg_of_name.get(base.rsplit(".", 1)[-1])
+            if reg is None or widths[reg] <= 1 or reg not in reg_vals:
+                continue
+            for k, inv in _decoder_options(reg_vals[reg], mine, flip, skip):
+                if (reg, k, inv) not in decs:
+                    decs.append((reg, k, inv))
+        if decs:
+            decs.sort(key=lambda d: d[2])
+            reg, k, inv = decs[0]
+            out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, 0, inv,
+                                 f"decoder {reg} == {k} over {SIG_CYCLES} cycles", decoder=(reg, k),
+                                 init=int(inits[reg] == k)))
+            continue
+        # a register bit (or its complement) with the flop's values
+        regs = [(r, False) for r in sig.get(mine, [])] + [(r, True) for r in sig.get(flip, [])]
+        free = [c for c in regs if c[0] not in taken]
+        regs = free or regs
+        if regs:
+            regs.sort(key=lambda c: c[1])  # plain before inverted
+            (reg, bit), inv = regs[0]
             taken.add((reg, bit))
             out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, bit, inv,
                                  f"values over {SIG_CYCLES} cycles"))
             continue
-        ref, inv, via, init = nets[0]
-        if ref[0] == "s":  # a state bit reached by a name form the register search missed
-            var = state_var[ref[1]]
-            out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), var.name, ref[2], inv,
-                                 via, net=ref, init=(var.init >> ref[2]) & 1))
-        else:
-            out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), ref[1], ref[2], inv,
-                                 via, net=ref, defname=probe_of[(ref[1], ref[2])], init=init))
+        # an input-free RTL net with the flop's values
+        nets = []
+        for ref, inv, via in cands[v.name]:
+            vals = ([row[ref[1]][widths[ref[1]] - 1 - ref[2]] for row in tra.rt]
+                    if ref[0] == "s" else tra.probes[probe_of[(ref[1], ref[2])]])
+            if "".join(vals[skip:]) == (flip if inv else mine):
+                nets.append((ref, inv, via, int(vals[0])))
+        if nets:
+            ref, inv, via, init = nets[0]
+            if ref[0] == "s":  # a state bit reached by a name form the register search missed
+                out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), ref[1], ref[2],
+                                     inv, via, net=ref, init=(inits[ref[1]] >> ref[2]) & 1))
+            else:
+                out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), ref[1], ref[2],
+                                     inv, via, net=ref, defname=probe_of[(ref[1], ref[2])], init=init))
+            continue
+        # an unnamed decoder: `mine` is 1 exactly where a register takes one value
+        found = _search_decoder(reg_vals, mine, flip, skip)
+        if found is not None:
+            reg, k, inv = found
+            out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, 0, inv,
+                                 f"decoder {reg} == {k} over {SIG_CYCLES} cycles", decoder=(reg, k),
+                                 init=int(inits[reg] == k)))
+            continue
+        # a name match whose values disagree keeps its name: the values may be
+        # off because the netlist really is different (a mutated design), and
+        # the Lean proof, not matching, is the authority. `check_matches` fails
+        # the run before Lean.
+        fallback = {m.field: m for m in named_failed}.get(v.name)
+        if fallback is not None:
+            out.append(fallback)
+            continue
+        if v.name in hints:
+            reg, bit = hints[v.name]
+            raise ASIClibError(f"netlist flop {v.cell} ({v.name}) is named after RTL register "
+                               f"{reg} bit {bit}, but its values over {SIG_CYCLES} random cycles "
+                               f"are neither that bit's nor its complement's, nor a decoder of it")
+        seen = sorted({n for b, _ in reached[v.name] for n, _ in gnames.get(b, [])})[:8]
+        raise ASIClibError(f"netlist flop {v.cell} ({v.name}) matches no RTL register bit by name, "
+                           f"nor by its values over {SIG_CYCLES} random cycles"
+                           + (f", nor an input-free RTL net of that name (names seen: {seen})"
+                              if not cands[v.name] else ""))
     return out
 
 
@@ -337,6 +566,221 @@ def init_matches(rtl: Model, gate: Model, matches: list[FlopMatch]) -> bool:
     return all(value(m) ^ int(m.inverted) == ginit[m.field] for m in matches)
 
 
+# ---------------------------------------------------------------------------
+# The invariant: what synthesis merged or re-encoded holds on reachable states
+
+
+MAX_INVARIANT_CANDIDATES = 128
+MAX_PARTNERS = 4
+
+
+def _covered_bits(rtl: Model, matches: list[FlopMatch]) -> set[tuple[str, int]]:
+    """The RTL register bits `abs` reads: directly, through a probed net's cone,
+    or every bit of the register a decoder is over."""
+    widths = {v.name: v.width for v in rtl.states}
+    out: set[tuple[str, int]] = set()
+    for m in matches:
+        if m.decoder is not None:
+            reg = m.decoder[0]
+            out |= {(reg, k) for k in range(widths[reg])}
+        elif m.net is not None:
+            if m.net[0] == "s":
+                out.add((m.net[1], m.net[2]))
+                continue
+            for n in rtl.cone([m.net[1]]):
+                for a in n.args:
+                    for p in (a if isinstance(a, list) else [a]):
+                        if isinstance(p, Ref) and p.space == "s":
+                            out |= {(p.name, k) for k in range(widths[p.name])}
+        else:
+            out.add((m.reg, m.bit))
+    return out
+
+
+def _bit_term(state: str, path: str, width: int, bit: int) -> str:
+    base = f"({state}).{path}"
+    return base if width == 1 and bit == 0 else f"(BitVec.extractLsb' {bit} 1 {base})"
+
+
+def _next_keys(rtl: Model, tra: Traces) -> dict[str, object]:
+    """A structural key per register: the cone of its next value, with every
+    state reference replaced by that register's value trace. Duplicated logic
+    (two copies of a reset synchroniser) gets one key, so the equality between
+    the copies is `a == b` with identical next cones, while an accidental
+    trace match to an unrelated bit does not."""
+    widths = {v.name: v.width for v in rtl.states}
+    vsig = {v.name: "".join(row[v.name] for row in tra.rt[tra.skip:]) for v in rtl.states}
+    memo: dict[str, object] = {}
+
+    def piece(p) -> object:
+        if p.ref is None:
+            return ("lit", p.length, p.value)
+        if p.ref.space == "s":
+            return ("s", vsig.get(p.ref.name, p.ref.name), p.lo, p.length)
+        if p.ref.space == "i":
+            return ("i", p.ref.name, p.lo, p.length)
+        return ("w", name(p.ref.name), p.lo, p.length)
+
+    def name(n: str) -> object:
+        if n in memo:
+            return memo[n]
+        node = rtl.node(n)
+        args: list[object] = []
+        for a in node.args:
+            if isinstance(a, list):
+                args.append(("bus", tuple(piece(p) for p in a)))
+            elif isinstance(a, str):
+                args.append(("w", name(a)))
+            elif isinstance(a, Ref):
+                args.append(("r", a.space, vsig.get(a.name, a.name) if a.space == "s" else a.name))
+            elif isinstance(a, bool):
+                args.append(("b", a))
+            elif isinstance(a, int):
+                args.append(("n", a))
+            else:
+                args.append(("o", repr(a)))
+        key = (node.op, node.width, tuple(args))
+        memo[n] = key
+        return key
+
+    return {v.name: name(v.next) if v.next else None for v in rtl.states}
+
+
+def invariant_candidates(rtl: Model, matches: list[FlopMatch], tra: Traces
+                         ) -> list[tuple[str, "Callable[[str], str]"]]:
+    """Candidate equalities between RTL register bits (or a bit and a
+    complement) that hold on every cycle of the trace, one per bit that `abs`
+    does not read.
+
+    Synthesis merges duplicate registers (two identical reset synchronisers,
+    say): `abs` maps the merged flop to one copy, but the netlist logic the flop
+    drives belongs to the other copy, so the step lemma holds only when the
+    copies are equal. The equality of a bit outside `abs`'s image with one in it
+    is exactly what the proof needs; Lean decides which candidates are
+    inductive (see `_houdini`)."""
+    widths = {v.name: v.width for v in rtl.states}
+    names = emit_lean.state_names(rtl)
+    skip = tra.skip
+    sig: dict[str, list[tuple[str, int]]] = {}
+    for v in rtl.states:
+        for k in range(v.width):
+            s = "".join(row[v.name][v.width - 1 - k] for row in tra.rt[skip:])
+            sig.setdefault(s, []).append((v.name, k))
+    covered = _covered_bits(rtl, matches)
+    keys = _next_keys(rtl, tra)
+    cands = []
+    for v in rtl.states:
+        for k in range(v.width):
+            if (v.name, k) in covered:
+                continue
+            s = "".join(row[v.name][v.width - 1 - k] for row in tra.rt[skip:])
+            pool = [c for c in sig.get(s, []) if c in covered]
+            inverted = False
+            if not pool:
+                pool = [c for c in sig.get(_flip(s), []) if c in covered]
+                inverted = True
+            if not pool:
+                continue
+            me = v.name.rsplit(".", 1)[-1]
+            # identical next-cone logic first (the duplicate-register case), then
+            # the same leaf name, then register order
+            pool.sort(key=lambda c: (keys.get(v.name) != keys.get(c[0]),
+                                     c[0].rsplit(".", 1)[-1] != me, c))
+            # several partners may share the trace (every constant-1 bit does);
+            # Houdini keeps the inductive ones, so propose a few, not one
+            for b in pool[:MAX_PARTNERS]:
+                a = (v.name, k)
+                pa, pb = emit_lean.field_path(names, a[0], str), emit_lean.field_path(names, b[0], str)
+                wa, wb = widths[a[0]], widths[b[0]]
+
+                def text(state: str, pa=pa, pb=pb, wa=wa, wb=wb, a=a, b=b,
+                         inverted=inverted) -> str:
+                    x = _bit_term(state, pa, wa, a[1])
+                    y = _bit_term(state, pb, wb, b[1])
+                    return f"({x} {'!=' if inverted else '=='} {y})"
+
+                desc = f"{a[0]}[{a[1]}] {'!=' if inverted else '=='} {b[0]}[{b[1]}]"
+                cands.append((desc, text, me == b[0].rsplit(".", 1)[-1]))
+    # duplicate instance scopes first (the same leaf name), then register order
+    cands.sort(key=lambda c: not c[2])
+    return [(d, t) for d, t, _same in cands[:MAX_INVARIANT_CANDIDATES]]
+
+
+def _error_lines(text: str) -> set[int]:
+    return {int(m.group(1)) for m in re.finditer(r":(\d+):\d+: error", text)}
+
+
+def _houdini(rtl: Model, rns: str, model_text: str, rdefs: list[str],
+             cands: list[tuple[str, "Callable[[str], str]"]], workdir, ns: str,
+             timeout: float = 7200) -> str | None:
+    """Greedy Houdini, with Lean as the oracle: assume the conjunction of all
+    remaining candidates, prove each one's step (and its value at `init`)
+    separately, drop the ones that fail, repeat. A candidate is only removed
+    because Lean rejected it; the survivors are then proved again as
+    `inv_init`/`inv_step` in the emitted file."""
+    from asiclib import tools
+    if not cands:
+        return None
+    alive = list(cands)
+    if workdir:
+        work = Path(workdir).resolve() / "invariant"
+        work.mkdir(parents=True, exist_ok=True)
+    else:
+        work = Path(tempfile.mkdtemp(prefix="asiclib-houdini-"))
+    src = work / "Houdini.lean"
+    imports: list[str] = []
+    for line in model_text.splitlines():
+        if line.startswith("import ") and line not in imports:
+            imports.append(line)
+    body = [line for line in model_text.splitlines() if not line.startswith("import ")]
+    unfold = ", ".join(["inv"] + rdefs)
+    for _round in range(len(cands) + 1):
+        conj = " &&\n    ".join(t("s") for _, t in alive)
+        lines = ["/- asiclib: greedy Houdini over candidate register equalities. Do not edit. -/"]
+        lines += imports + ["import ASIClib.Invariant", ""]
+        lines += ["set_option autoImplicit false", "set_option maxRecDepth 100000",
+                  "set_option maxHeartbeats 0", "set_option linter.all false", ""]
+        lines += body
+        lines += [f"namespace {ns}.Houdini", "", f"open ASIClib {rns}", "",
+                  "/-- The candidates still assumed: a conjunction of Bool equalities. -/",
+                  f"def inv (s : {rns}.State) : Bool :=", f"  {conj}", ""]
+        lines += ["theorem inv_init : inv " + rns + ".init = true := by",
+                  f"  model_reduce [{unfold}, {rns}.init]", "  inv_decide", ""]
+        for k, (_desc, text) in enumerate(alive):
+            lines += [f"theorem conj{k}_init : {text(f'{rns}.init')} = true := by",
+                      f"  model_reduce [{unfold}, {rns}.init]", "  inv_decide", ""]
+            lines += [f"theorem conj{k}_step (s : {rns}.State) (i : {rns}.Input) :",
+                      f"    inv s = true → {text(f'({rns}.next s i)')} = true := by",
+                      f"  model_reduce [{unfold}]", "  inv_decide", ""]
+        lines += [f"end {ns}.Houdini", ""]
+        text = "\n".join(lines)
+        src.write_text(text, encoding="utf-8")
+        # a Lean error names its line; map it back to the candidate whose theorem
+        # block holds it (the conjunction body spans several lines, so count the
+        # text, not the list)
+        written = text.split("\n")
+        blocks: dict[int, list[tuple[int, int]]] = {}
+        for j, ln in enumerate(written):
+            if ln.startswith("theorem conj"):
+                k = int(re.match(r"theorem conj(\d+)_", ln).group(1))
+                blocks.setdefault(k, []).append((j + 1, j + 4))
+        try:
+            res = tools.run([tools.require("lake"), "env", "lean", src], tools.lean_root(),
+                            timeout=timeout)
+        except Exception:  # a timeout: no invariant, the main proof reports the failure
+            return None
+        if res.returncode == 0 and "error" not in res.stdout:
+            return conj
+        errors = _error_lines(res.stdout)
+        bad = {k for k, rs in blocks.items() for a, b in rs for ln in errors if a <= ln <= b}
+        if not bad:
+            return None  # failure outside a candidate (parse error, unknown name)
+        alive = [c for k, c in enumerate(alive) if k not in bad]
+        if not alive:
+            return None
+    return None
+
+
 def build_pair(design: Design, name: str | None = None, workdir=None):
     # memory read registers stay flip-flops, as in a netlist whose ROMs became logic
     rtl_net = elaborate(replace(design, cuts=[]), workdir, read_dff=False)
@@ -351,19 +795,37 @@ def build_pair(design: Design, name: str | None = None, workdir=None):
 
 def generate(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist, rns: str,
              manifest_name: str = "", rmod: str | None = None, gmod: str | None = None,
-             matches: list[FlopMatch] | None = None) -> Generated:
+             matches: list[FlopMatch] | None = None, design: Design | None = None,
+             workdir=None, cache: dict | None = None) -> Generated:
     """The RTL model, the netlist model and the equivalence (`rtl_eq_netlist`)."""
     gns, ens = f"{rns}.Netlist", f"{rns}.NetlistEq"
     if matches is None:
-        matches = match_flops(rtl, rtl_net, gate, gate_net)
+        matches = match_flops(rtl, rtl_net, gate, gate_net, design, workdir, cache)
+    cache = cache if cache is not None else {}
     rtext, rdefs = emit_lean.emit_full(rtl, rns, manifest_name)
     gtext, gdefs = emit_lean.emit_full(gate, gns, manifest_name, io_alias=rns,
                                        imports=(rmod,) if rmod else ())
-    # a flop holding a function of RTL state: one def per net bit, in the proof's namespace
+    # a flop holding a function of RTL state, or an RTL decoder: one def per
+    # flop, in the proof's namespace
     prelude: list[str] = []
     unfold: list[str] = []
     seen: set[str] = set()
+    decoders = 0
     for m in matches:
+        if m.decoder is not None:
+            if not m.defname:
+                reg, k = m.decoder
+                width = next(v.width for v in rtl.states if v.name == reg)
+                path = emit_lean.field_path(emit_lean.state_names(rtl), reg, str)
+                m.defname = f"dec_{len(seen)}"
+                prelude += [f"/-- The decoder `{reg} == {k}`: a one-hot flop left by an FSM "
+                            f"re-encoding. -/",
+                            f"def {m.defname} (s : {rns}.State) : BitVec 1 :=",
+                            f"  (ASIClib.Cells.ofBool 1 (s.{path} == {k}#{width}))", ""]
+                unfold += [f"{ens}.{m.defname}"]
+            seen.add(m.defname)
+            decoders += 1
+            continue
         if not m.defname or m.net is None or m.defname in seen:
             continue
         seen.add(m.defname)
@@ -371,19 +833,34 @@ def generate(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist, rns: 
                                           state_ty=f"{rns}.State")
         prelude += lines
         unfold += [f"{ens}.{d}" for d in defs]
-    inv = sum(m.inverted for m in matches)
+    inv_body, inv_count = None, 0
+    if design is not None and cache.get("traces") is not None:
+        cands = invariant_candidates(rtl, matches, cache["traces"])
+        if cands:
+            inv_body = _houdini(rtl, rns, rtext, rdefs, cands, workdir, ens)
+            if inv_body:
+                inv_count = inv_body.count("==") + inv_body.count("!=")
+            else:
+                inv_body = None
+    flipped = sum(m.inverted for m in matches)
     exprs = sum(m.defname is not None for m in matches)
+    noun = "equality" if inv_count == 1 else "equalities"
+    inv_note = (f"; {inv_count} register {noun} hold on reachable states" if inv_body else "")
     etext = emit_map_equiv(
         gate, gns, rtl, rns, [(m.field, m.path, _expr(rtl, m), "reg") for m in matches], gdefs, rdefs,
         tuple(x for x in (rmod, gmod) if x), ens,
-        f"the RTL equals its gate-level netlist ({len(matches)} flops, {inv} stored inverted, "
-        f"{exprs} holding a function of RTL state)",
+        f"the RTL equals its gate-level netlist ({len(matches)} flops, {flipped} stored inverted, "
+        f"{exprs} holding a function of RTL state{inv_note})",
         ("rtl_eq_netlist", "netlist_eq_rtl"),
         "The netlist state of an RTL state: each flop is one RTL register bit (inverted where "
-        "synthesis stored it so), or an input-free RTL net, a function of the state.",
+        "synthesis stored it so), an input-free RTL net, or a decoder of an RTL register (a "
+        "re-encoded FSM); a function of the state.",
         "**The RTL equals its gate-level netlist**: equal outputs under every stimulus, from power-on.",
         init_ok=init_matches(rtl, gate, matches), ons=rns, prelude=prelude,
-        unfold_extra=tuple(unfold))
+        unfold_extra=tuple(unfold), inv=inv_body,
+        inv_doc=(f"The {inv_count} RTL register {noun} that synthesis's merging and re-encoding "
+                 f"needs (they hold on reachable states, not on every state). Lean re-proves them "
+                 f"inductive in `inv_init`/`inv_step` below.") if inv_body else "")
     return Generated(rtl, gate, rtext, gtext, etext)
 
 
@@ -391,9 +868,22 @@ def prove(design: Design, workdir=None, matches: list[FlopMatch] | None = None
           ) -> tuple[list[FlopMatch], ProofResult]:
     from asiclib import tools
     rtl, rtl_net, gate, gate_net = build_pair(design, None, workdir)
+    cache: dict = {}
     if matches is None:
-        matches = match_flops(rtl, rtl_net, gate, gate_net, design, workdir)
-    g = generate(rtl, rtl_net, gate, gate_net, f"GlCheck.{rtl.name}", matches=matches)
+        matches = match_flops(rtl, rtl_net, gate, gate_net, design, workdir, cache)
+    if "traces" not in cache:
+        cache["traces"] = _run_traces(rtl, gate, {}, design, workdir)
+    bad = check_matches(matches, rtl, cache)
+    if bad:
+        m = bad[0]
+        msg = (f"{len(bad)} netlist flop(s) disagree with their proposed RTL value over {SIG_CYCLES} "
+               f"random cycles (the value trace pre-check), e.g. {m.field} vs {m.reg}"
+               + (f" bit {m.bit}" if m.net is None and m.decoder is None else "")
+               + ": the state map is wrong, so the netlist really is different")
+        return matches, ProofResult(False, len(matches), len(rtl.outputs), 0.0, msg, "rtl_eq_netlist",
+                                    "flops")
+    g = generate(rtl, rtl_net, gate, gate_net, f"GlCheck.{rtl.name}", matches=matches,
+                 design=design, workdir=workdir, cache=cache)
     with tempfile.TemporaryDirectory(prefix="asiclib-gl-") as tmp:
         work = Path(workdir).resolve() if workdir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)

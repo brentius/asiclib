@@ -41,6 +41,45 @@ theorem Machine.always_of_inv_under {S I O : Type} {step : S → I → S} {out :
     | succ k ih => exact hs _ _ (ha k) ih
   exact hp _ _ (ha n) (hinv n)
 
+/-- **A state map along a trace**, when it commutes with the step only on states
+that satisfy an inductive invariant. Synthesis can merge duplicate registers or
+re-encode a state machine, so `f` may fail on unreachable states (see M5
+"netlists whose state is not RTL bits"). -/
+theorem Machine.stateAt_map_of_inv {SC SA I O : Type} {stepC : SC → I → SC} {outC : SC → I → O}
+    {stepA : SA → I → SA} {outA : SA → I → O} (f : SC → SA) (inv : SC → Bool)
+    {c0 : SC} {a0 : SA} (h0 : f c0 = a0) (hinv0 : inv c0 = true)
+    (hs : ∀ c i, inv c = true → inv (stepC c i) = true)
+    (hstep : ∀ c i, inv c = true → f (stepC c i) = stepA (f c) i) (stim : Nat → I) :
+    ∀ n, f ((⟨stepC, outC⟩ : Machine SC I O).stateAt stim c0 n)
+      = (⟨stepA, outA⟩ : Machine SA I O).stateAt stim a0 n := by
+  have hAll : ∀ k, inv ((⟨stepC, outC⟩ : Machine SC I O).stateAt stim c0 k) = true :=
+    Machine.invariant _ stim c0 (fun s => inv s = true) hinv0 (fun s i h => hs s i h)
+  intro n
+  induction n with
+  | zero => exact h0
+  | succ n ih =>
+    show f (stepC _ _) = stepA _ _
+    rw [hstep _ _ (hAll n), ih]
+
+/-- **Refinement through a reachable-state invariant.** `f` maps the
+implementation's states to the reference's, but only commutes with the step and
+preserves the outputs on states satisfying `inv` (`inv` holds at the start and is
+inductive). This is `BoundedRefines.ofFns` with the all-states hypothesis
+replaced by `inv s = true`; with `inv := fun _ => true` it is that theorem. -/
+theorem BoundedRefines.ofInv {SC SA I O : Type} {stepC : SC → I → SC} {outC : SC → I → O}
+    {stepA : SA → I → SA} {outA : SA → I → O} (f : SC → SA) (inv : SC → Bool)
+    {c0 : SC} {a0 : SA} (h0 : f c0 = a0) (hinv0 : inv c0 = true)
+    (hs : ∀ c i, inv c = true → inv (stepC c i) = true)
+    (hstep : ∀ c i, inv c = true → f (stepC c i) = stepA (f c) i)
+    (hout : ∀ c i, inv c = true → outC c i = outA (f c) i) :
+    BoundedRefines ⟨stepC, outC⟩ c0 ⟨stepA, outA⟩ a0 noPrem := by
+  intro stim N _ n _
+  have hAll : ∀ k, inv ((⟨stepC, outC⟩ : Machine SC I O).stateAt stim c0 k) = true :=
+    Machine.invariant _ stim c0 (fun s => inv s = true) hinv0 (fun s i h => hs s i h)
+  show outC _ _ = outA _ _
+  rw [← Machine.stateAt_map_of_inv f inv h0 hinv0 hs hstep stim n]
+  exact hout _ _ (hAll n)
+
 /-- **A contract between cuts.** A cut whose own certificate proves its
 assertions `propS` under its assumptions `assmS` (on its inputs) keeps them
 inside a parent, provided the parent always drives the cut so that `assmS`

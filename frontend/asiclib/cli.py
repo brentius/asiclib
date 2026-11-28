@@ -130,9 +130,11 @@ def cmd_gen(args) -> int:
         rtl, rtl_net, gate, gate_net = netlist_eq.build_pair(design, args.name, args.workdir)
         gout = out.with_name(out.stem + "Netlist.lean")
         geout = out.with_name(out.stem + "NetlistEq.lean")
+        cache: dict = {}
+        matches = netlist_eq.match_flops(rtl, rtl_net, gate, gate_net, design, args.workdir, cache)
         g = netlist_eq.generate(rtl, rtl_net, gate, gate_net, fns, man.name,
                                 _lean_module(out, args.lean_root), _lean_module(gout, args.lean_root),
-                                netlist_eq.match_flops(rtl, rtl_net, gate, gate_net, design, args.workdir))
+                                matches, design=design, workdir=args.workdir, cache=cache)
         gout.write_text(g.comp_text, encoding="utf-8")
         geout.write_text(g.eq_text, encoding="utf-8")
         print(f"generated {gout} ({len(gate.states)} flops, {len(gate.nodes)} nodes) and {geout} "
