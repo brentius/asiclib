@@ -30,42 +30,42 @@ def abs (s : Gen.AccPair.Cut.State) : Gen.AccPair.State :=
 
 theorem next_q0 (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
     (abs (Gen.AccPair.Cut.next s i)).q0 = (Gen.AccPair.next (abs s) i).q0 := by
-  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.next, Gen.AccPair.out]
+  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input, Gen.AccPair.next, Gen.AccPair.out]
   cone_eq
 
 theorem next_u0_carry (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
     (abs (Gen.AccPair.Cut.next s i)).u0_carry = (Gen.AccPair.next (abs s) i).u0_carry := by
-  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.next, Gen.AccPair.out]
+  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input, Gen.AccPair.next, Gen.AccPair.out]
   cone_eq
 
 theorem next_q1 (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
     (abs (Gen.AccPair.Cut.next s i)).q1 = (Gen.AccPair.next (abs s) i).q1 := by
-  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.next, Gen.AccPair.out]
+  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input, Gen.AccPair.next, Gen.AccPair.out]
   cone_eq
 
 theorem next_u1_carry (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
     (abs (Gen.AccPair.Cut.next s i)).u1_carry = (Gen.AccPair.next (abs s) i).u1_carry := by
-  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.next, Gen.AccPair.out]
+  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input, Gen.AccPair.next, Gen.AccPair.out]
   cone_eq
 
 theorem next_phase (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
     (abs (Gen.AccPair.Cut.next s i)).phase = (Gen.AccPair.next (abs s) i).phase := by
-  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.next, Gen.AccPair.out]
+  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input, Gen.AccPair.next, Gen.AccPair.out]
   cone_eq
 
 theorem out_q0 (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
     (Gen.AccPair.Cut.out s i).q0 = (Gen.AccPair.out (abs s) i).q0 := by
-  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.next, Gen.AccPair.out]
+  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input, Gen.AccPair.next, Gen.AccPair.out]
   cone_eq
 
 theorem out_q1 (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
     (Gen.AccPair.Cut.out s i).q1 = (Gen.AccPair.out (abs s) i).q1 := by
-  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.next, Gen.AccPair.out]
+  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input, Gen.AccPair.next, Gen.AccPair.out]
   cone_eq
 
 theorem out_any_wrap (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
     (Gen.AccPair.Cut.out s i).any_wrap = (Gen.AccPair.out (abs s) i).any_wrap := by
-  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.next, Gen.AccPair.out]
+  model_reduce [abs, Gen.AccPair.Cut.Acc.next, Gen.AccPair.Cut.Acc.out, Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input, Gen.AccPair.next, Gen.AccPair.out]
   cone_eq
 
 theorem next_eq (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) : abs (Gen.AccPair.Cut.next s i) = Gen.AccPair.next (abs s) i :=
@@ -76,9 +76,20 @@ theorem out_eq (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) : Gen.AccPair
 
 theorem init_eq : abs Gen.AccPair.Cut.init = Gen.AccPair.init := rfl
 
+theorem u0_step (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
+    (Gen.AccPair.Cut.next s i).u0 = Gen.AccPair.Cut.Acc.next s.u0 (Gen.AccPair.Cut.u0_input s i) := by
+  model_reduce [Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input]
+  rfl
+
+theorem u1_step (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
+    (Gen.AccPair.Cut.next s i).u1 = Gen.AccPair.Cut.Acc.next s.u1 (Gen.AccPair.Cut.u1_input s i) := by
+  model_reduce [Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input]
+  rfl
+
 /-- **The composed model equals the flat model**: equal outputs under every stimulus. -/
 theorem composed_eq_flat : BoundedRefines Gen.AccPair.Cut.machine Gen.AccPair.Cut.init Gen.AccPair.machine Gen.AccPair.init noPrem :=
-  BoundedRefines.ofFns abs next_eq out_eq init_eq
+  BoundedRefines.ofFns (stepC := Gen.AccPair.Cut.next) (outC := Gen.AccPair.Cut.out) (stepA := Gen.AccPair.next)
+    (outA := Gen.AccPair.out) abs next_eq out_eq init_eq
 
 theorem flat_eq_composed : BoundedRefines Gen.AccPair.machine Gen.AccPair.init Gen.AccPair.Cut.machine Gen.AccPair.Cut.init noPrem :=
   composed_eq_flat.symm

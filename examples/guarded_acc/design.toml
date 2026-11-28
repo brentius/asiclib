@@ -1,0 +1,10 @@
+[design]
+name = "guarded_acc"
+top = "guarded_acc"
+sources = ["rtl/guarded_acc.v"]
+
+[clock]
+port = "clk"
+
+[cuts]
+modules = ["sat_acc"]

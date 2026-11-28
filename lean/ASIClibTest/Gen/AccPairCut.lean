@@ -120,6 +120,23 @@ def out (s : State) (i : Input) : Output :=
     q1 := u1_q,
     any_wrap := w5 }
 
+/-- The inputs of instance `u0`. -/
+def u0_input (s : State) (i : Input) : Acc.Input :=
+  let u0_in : Acc.Input := (Acc.Input.mk i.rst_n i.sel (Cells.lit 1 0) i.d)
+  u0_in
+
+/-- The inputs of instance `u1`. -/
+def u1_input (s : State) (i : Input) : Acc.Input :=
+  let u0_in : Acc.Input := (Acc.Input.mk i.rst_n i.sel (Cells.lit 1 0) i.d)
+  let u0_out : Acc.Output := Acc.out s.u0 u0_in
+  let u0_q : BitVec 8 := u0_out.q
+  let q_phase : BitVec 2 := Cells.arst false i.rst_n ((Cells.lit 2 0)) s.phase
+  let w2 : BitVec 1 := Cells.ofBool 1 (q_phase == (Cells.lit 2 3))
+  let w3 : BitVec 1 := Cells.ofBool 1 (i.sel.toNat == 0)
+  let w4 : BitVec 8 := i.d ^^^ u0_q
+  let u1_in : Acc.Input := (Acc.Input.mk i.rst_n w3 w2 w4)
+  u1_in
+
 def machine : Machine State Input Output := ⟨next, out⟩
 
 /-- Power-on state (`init` attributes, otherwise 0). -/

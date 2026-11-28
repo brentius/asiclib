@@ -1,0 +1,11 @@
+[design]
+name = "rr_arbiter"
+top = "rr_arbiter"
+sources = ["rtl/rr_arbiter.v"]
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst_n"
+active_low = true

@@ -22,7 +22,7 @@ takes intent from wherever that intent already lives:
 
 ## Status
 
-**M0 (skeleton), M1 (emitter), M2 (cell semantics + differential tests) and M3 (cuts, with a proof that the composed model equals the flat one) are done.** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
+**M0 (skeleton), M1 (emitter), M2 (cell semantics + differential tests) M3 (cuts, with a proof that the composed model equals the flat one) and M4 (invariant certificates for embedded assertions, contracts between cuts) are done.** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
 
 - **Lean library** (`lean/ASIClib/`). Built and kernel-checked. The generic
   theorems use only `propext` and `Quot.sound`.
@@ -38,6 +38,8 @@ takes intent from wherever that intent already lives:
     primitives that are each proved equal to core `BitVec`.
   - `Equiv`: tactics for equivalence proofs between generated models
     (`model_reduce`, `cells_simp`, `cone_eq`, with `bv_decide`).
+  - `Invariant`: invariant certificates (`Machine.always_of_inv`, `_under`
+    assumptions) and contracts between cuts (`Machine.contract`).
   - `Expect`/`Stim`: output predicates and stimulus builders (UART frames,
     Manchester, clocked buses, open-drain lines, golden waveforms).
 - **Frontend** (`frontend/asiclib/`):
@@ -50,6 +52,10 @@ takes intent from wherever that intent already lives:
   - With `[cuts]`, `gen` also emits the composed model and a proof that it equals
     the flat model; `asiclib cuts` checks that proof (see
     [docs/PLAN.md](docs/PLAN.md#cuts-m3)).
+  - `asiclib prove` proves the design's embedded `assert`s. pono (IC3) finds
+    an inductive invariant, and Lean re-proves it. `--cuts` proves each cut
+    once and emits the contracts
+    ([docs/PLAN.md](docs/PLAN.md#invariant-certificates-m4)).
 
 Most of the Lean layer is lifted from the Metronome chip's verification and made
 generic. [docs/HARVEST.md](docs/HARVEST.md) records what came from where, and
@@ -57,7 +63,7 @@ how Metronome becomes a client.
 
 ## Quick start
 
-Needs Python ≥ 3.11, Yosys (the OSS CAD Suite) and Lean via elan.
+Needs Python ≥ 3.11, Yosys (the OSS CAD Suite; `prove` also uses its `pono`) and Lean via elan.
 
 ```text
 asiclib doctor                                   # or: python -m asiclib doctor
@@ -65,6 +71,7 @@ asiclib inventory examples/uart_tx/design.toml
 asiclib inventory --top my_top -I rtl rtl/*.v    # without a design.toml
 asiclib gen examples/acc_pair/design.toml -o lean/ASIClibTest/Gen/AccPair.lean
 asiclib cuts examples/acc_pair/design.toml       # composed_eq_flat, checked by Lean
+asiclib prove examples/rr_arbiter/design.toml    # assertions: IC3 invariant, re-proved by Lean
 lake build                                       # the Lean library and smoke tests
 python -m pytest                                 # frontend tests
 ```

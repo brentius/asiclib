@@ -76,6 +76,9 @@ attribute [cells_bv] ASIClib.Cells.arst
 /-- Unfold the bit-vector-friendly `Cells` and rewrite the fast primitives to core `BitVec`. -/
 macro "cells_simp" : tactic => `(tactic| simp only [cells_bv])
 
+/-- `cells_simp`, or nothing when there is nothing to rewrite. -/
+macro "cells_simp?" : tactic => `(tactic| try simp only [cells_bv])
+
 /-- The closer for one register or output: identical cones by `rfl` (checked
 at reducible transparency, so a mismatch fails fast), otherwise `bv_decide`. -/
 macro "cone_eq" : tactic => `(tactic| first
@@ -103,6 +106,12 @@ partial def headModel (unfold : NameSet) (e : Expr) : MetaM Expr := do
     match ← ctorField? s' idx with
     | some f => headModel unfold f
     | none => return if s' == s then e else e.updateProj! s'
+  | .const n lvls =>
+    if unfold.contains n then
+      let some info := (← getEnv).find? n | return e
+      let some v := info.value? | return e
+      return ← headModel unfold (v.instantiateLevelParams info.levelParams lvls)
+    return e
   | .app .. =>
     let f := e.getAppFn
     if f.isLambda then return ← headModel unfold e.headBeta

@@ -1,0 +1,53 @@
+{
+  "generator": "asiclib 0.1.0",
+  "top": "rr_arbiter",
+  "namespace": "Gen.RrArbiter",
+  "source_sha256": "b1efab0640434c0686ebef84d4ddef5626c59176c6702148b1e4920af9b3ac7d",
+  "yosys_script": "read_verilog -sv \"rtl/rr_arbiter.v\"\nhierarchy -check -top rr_arbiter\nproc\nmemory -nomap\nflatten -noscopeinfo\nopt_expr\nopt_clean\ndffunmap\nopt_clean\n",
+  "clock": "clk",
+  "names": {
+    "inputs": {
+      "rst_n": "rst_n",
+      "req": "req"
+    },
+    "outputs": {
+      "gnt": "gnt"
+    },
+    "state": {
+      "wait0": "wait0",
+      "wait1": "wait1",
+      "wait2": "wait2",
+      "wait3": "wait3",
+      "ptr": "ptr"
+    },
+    "memories": {}
+  },
+  "blackbox_instances": {},
+  "checks": [
+    {
+      "name": "chk0",
+      "flavor": "assert",
+      "origin": "$check $C:/Users/b_yee23/Documents/projects/ASIClib/examples/rr_arbiter/rtl/rr_arbiter.v:33$assert$31 (rr_arbiter.v:33.9-33.46)"
+    },
+    {
+      "name": "chk1",
+      "flavor": "assert",
+      "origin": "$check $C:/Users/b_yee23/Documents/projects/ASIClib/examples/rr_arbiter/rtl/rr_arbiter.v:34$assert$35 (rr_arbiter.v:34.9-34.38)"
+    },
+    {
+      "name": "chk2",
+      "flavor": "assert",
+      "origin": "$check $C:/Users/b_yee23/Documents/projects/ASIClib/examples/rr_arbiter/rtl/rr_arbiter.v:35$assert$39 (rr_arbiter.v:35.9-35.48)"
+    },
+    {
+      "name": "chk3",
+      "flavor": "assert",
+      "origin": "$check $C:/Users/b_yee23/Documents/projects/ASIClib/examples/rr_arbiter/rtl/rr_arbiter.v:36$assert$43 (rr_arbiter.v:36.9-36.82)"
+    }
+  ],
+  "x_choices": [],
+  "assumptions": [
+    "one clock edge per step; inputs change only just after an edge"
+  ],
+  "nodes": 52
+}

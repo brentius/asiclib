@@ -80,6 +80,17 @@ class Memory:
 
 
 @dataclass
+class Check:
+    """An embedded assertion (`$check`/`$assert`): `a` must hold whenever `en` does."""
+    name: str
+    flavor: str          # "assert" | "assume" | "cover"
+    en: Bus
+    a: Bus
+    origin: str
+    internal: bool = False  # from a flattened submodule
+
+
+@dataclass
 class Instance:
     """An instance of a cut module: its own model, called from the parent's step."""
     name: str            # the parent's State field
@@ -127,6 +138,17 @@ class Model:
     negedge: bool = False                 # registers trigger on the falling clock edge
     blackboxes: dict[str, list[str]] = field(default_factory=dict)  # kind -> instance order
     instances: list[Instance] = field(default_factory=list)
+    checks: list[Check] = field(default_factory=list)
+
+    def asserts(self) -> list[Check]:
+        """What must be proved. A flattened submodule's `assume` is a claim about
+        its environment, the rest of the design: an obligation, not a premise."""
+        return [c for c in self.checks
+                if c.flavor == "assert" or (c.flavor == "assume" and c.internal)]
+
+    def assumes(self) -> list[Check]:
+        """The premises: the top module's own `assume`s (about its inputs)."""
+        return [c for c in self.checks if c.flavor == "assume" and not c.internal]
 
     def node(self, name: str) -> Node:
         return self._index[name]
@@ -223,6 +245,7 @@ DIVMOD = {"$div": "div", "$mod": "mod", "$divfloor": "divfloor", "$modfloor": "m
 OTHER = {"$shift", "$shiftx", "$mux", "$bwmux", "$pmux", "$bmux", "$demux", "$pow", "$lut", "$sop"}
 ALIASES = {"$concat", "$slice"}
 IGNORED = {"$print", "$check", "$assert", "$assume", "$cover", "$live", "$fair"}
+CHECKS = {"$check", "$assert", "$assume", "$cover"}
 
 
 def _where(cell: Cell) -> str:
@@ -253,6 +276,7 @@ class _Builder:
         # cut models built so far, by module; shared by the whole hierarchy
         self.cache: dict[str, Model] = cache if cache is not None else {}
         self.instances: list[Instance] = []
+        self.checks: list[Check] = []
         # Separate pools: fields of different structures may share a name;
         # `let` names must avoid the binders `s` and `i`.
         self.in_names, self.st_names, self.out_names, self.names = Names(), Names(), Names(), Names()
@@ -388,6 +412,7 @@ class _Builder:
                                       f"(only cut modules and declared blackboxes may remain)")
                 self.cuts[c.type] = self.cut_model(target)
         clk_bit = self.clock()
+        self._clk_bit = clk_bit
         self.clock_name = None
         polarity = set()  # every clocked element, registers and memory ports alike
         for c in mod.cells.values():
@@ -474,10 +499,13 @@ class _Builder:
         # combinational cells: claim outputs first, fill arguments after
         for c in mod.cells.values():
             if (not c.internal or c.type in self.cuts or c.type in ("$dff", "$adff", "$mem_v2")
-                    or c.type in IGNORED):
+                    or (c.type in IGNORED and c.type not in CHECKS)):
                 continue
             if c.type in ALIASES:
                 self.alias_cell(c)
+                continue
+            if c.type in CHECKS:
+                self.check(c)
                 continue
             known = (c.type in UNARY or c.type in BINARY or c.type in SHIFTS or c.type in REDUCE
                      or c.type in LOGIC2 or c.type in DIVMOD or c.type in OTHER)
@@ -500,7 +528,8 @@ class _Builder:
                 if not c.internal:
                     continue  # blackbox pins: handled above
                 for port, bits in c.connections.items():
-                    if clk_bit in bits and not (port == "CLK" or (c.type == "$mem_v2" and port in ("WR_CLK", "RD_CLK"))):
+                    if clk_bit in bits and not (port == "CLK" or (c.type == "$mem_v2" and port in ("WR_CLK", "RD_CLK"))
+                                                or (c.type in CHECKS and port == "TRG")):
                         if c.port_directions.get(port, "input") == "input":
                             raise Unsupported(f"the clock is used as data by {_where(c)} port {port}")
             for p in mod.ports.values():
@@ -525,7 +554,36 @@ class _Builder:
         return Model(self.name, mod.name, self.net.digest, self.net.script, self.clock_name,
                      self.inputs, self.outputs, self.states, self.memories, self.order(),
                      self.xsites, self.assumptions, polarity == {0}, self.blackbox_order,
-                     self.instances)
+                     self.instances, self.checks)
+
+    # -- embedded checks ----------------------------------------------------------
+
+    def check(self, c: Cell) -> None:
+        """`$check` (or the older `$assert`/`$assume`/`$cover`): a condition on the
+        current cycle. A clocked check (`TRG` on the clock, at the model's edge)
+        samples the values just before the edge: the same state and inputs."""
+        if c.type == "$check":
+            flavor = str(c.parameters.get("FLAVOR", "assert"))
+            if c.param("TRG_WIDTH") > 0:
+                trg = c.connections.get("TRG", ())
+                pol = str(c.parameters.get("TRG_POLARITY", "1"))
+                if (c.param("TRG_ENABLE") != 1 or len(trg) != 1 or trg[0] != self._clk_bit
+                        or int(pol or "1") != self.edge):
+                    raise Unsupported(f"{_where(c)}: a check triggered other than by the clock edge")
+        else:
+            flavor = c.type[1:]
+        if flavor not in ("assert", "assume", "cover"):
+            raise Unsupported(f"{_where(c)}: check flavor {flavor}")
+        name = self.names.fresh(f"chk{len(self.checks)}")
+        internal = (c.name.startswith("$flatten\\") or " " in str(c.attributes.get("hdlname", ""))
+                    or "|" in str(c.attributes.get("src", "")))
+        chk = Check(name, flavor, [], [], _where(c), internal)
+        self.checks.append(chk)
+
+        def fill(c=c, chk=chk):
+            chk.en = self.bus(c.connections["EN"], _where(c) + " EN")
+            chk.a = self.bus(c.connections["A"], _where(c) + " A")
+        self.deferred.append(fill)
 
     # -- cuts -------------------------------------------------------------------
 

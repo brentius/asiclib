@@ -44,8 +44,8 @@ RTL ──Yosys (fixed recipe, hashed)──▶ netlist JSON ──emitter──
 | **M1** | Emitter for the flat model: bit-level IR (arbitrary slices and concatenations), `Gen.Input`/`State`/`Output`/`init`/`step`/`out`, fail-closed rejections; first generated model is `examples/uart_tx` | **done** |
 | **M2** | `ASIClib.Cells`: every word-level cell with Yosys's signedness and width rules, `$mem_v2`, and differential tests against iverilog (per cell and per design) | **done** |
 | **M3** | Cuts (`keep_hierarchy`), generated wiring, and a proof that `composed_eq_flat` | **done** |
-| **M4** | Invariant certificates (PDR → Lean), plus contracts between cuts | next |
-| **M5** | Tier-0 equivalence: gate-level netlists with Liberty-derived cells, RTL ≡ netlist | |
+| **M4** | Invariant certificates (PDR → Lean), plus contracts between cuts | **done** |
+| **M5** | Tier-0 equivalence: gate-level netlists with Liberty-derived cells, RTL ≡ netlist | next |
 | **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | |
 | **M7** | Validation: an unrelated small design end to end; Metronome as a client (its RTL ≡ LibreLane netlist, its scenarios re-proved on the generated model) | |
 
@@ -90,6 +90,52 @@ model `MCut.lean` and the proof `MCutEq.lean`.
   outputs would have to come from the parent). So is a clock pin used as data,
   or a cut on another clock or edge. A cut name that matches no instance is an
   error.
+
+## Invariant certificates (M4)
+
+`asiclib prove design.toml` proves a design's embedded assertions on every
+cycle, under every stimulus:
+
+1. The IR collects `$check` cells (immediate or clocked `assert`/`assume`). The
+   model gets `prop s i` (the assertions) and `assm s i` (the top's
+   assumptions). A flattened submodule's `assume` constrains its environment,
+   the rest of the design, so it is an *obligation* (part of `prop`), never a
+   premise.
+2. `asiclib.btor` writes the flat model as BTOR2 from the same IR, with the
+   state named by the Lean fields. The assertions read the cycle's inputs, so
+   they are delayed into one extra register `asiclib__ok`, and `bad = !ok`.
+   Assumptions become `constraint`s.
+3. pono (`mbic3`, then `ic3bits`) finds an inductive invariant `J(s, ok)` and
+   prints it as SMT-LIB. `asiclib.invariant` translates it to `inv s := J(s, 1)`.
+4. The certificate (`MInv.lean`) proves `inv_init`, `inv_step` and `inv_prop`:
+   `model_reduce`, then `cells_simp`, then `bv_decide`. Then
+   `Machine.always_of_inv(_under)` gives `always`.
+
+Nothing in steps 2 and 3 is trusted: a wrong invariant or a translation slip
+fails the Lean proof. A counterexample is reported from a BMC run.
+`examples/rr_arbiter` needs a real strengthening: one-hot grants hold because
+the rotating pointer stays one-hot, and the starvation bound needs the pointer
+position relative to every waiter.
+
+**Contracts between cuts.** `asiclib prove --cuts` proves each cut module's
+own assertions once, under its own assumptions. That is the cut's certificate
+in its sub-namespace. The tool then emits one guarantee per instance through
+`Machine.contract`: the cut's assertions hold inside the parent on every cycle
+where the parent meets the cut's assumptions. The step lemma
+`(next s i).u = Sub.next s.u (u_input s i)` is generated and holds by `rfl`.
+The parent's obligation is a property of the parent. In
+`examples/guarded_acc` it follows from the wiring alone, so one `bv_decide`
+discharges it (`ASIClibTest/GuardedAcc.lean`). In general it is an assertion
+of the flat model, where the cut's `assume` is already an obligation.
+
+**Trust.** `bv_decide` checks its SAT certificate (LRAT) by compiled
+evaluation, so a theorem it closes depends on one `…bv_decide.ax` axiom per
+call. This is the same trust as `native_decide`: the Lean compiler. Cones
+closed by `rfl` add nothing.
+
+**Limits (fail closed).** Memories, division, `$pow`, signed shift amounts and
+cut instances are not translated to BTOR2 (prove on the flat model). Liveness
+and `cover` are not handled.
 
 ## Speed budget (to measure in M1)
 

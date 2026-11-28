@@ -449,6 +449,34 @@ def _emit_model(model: Model, optimise: bool, io_alias: str | None = None) -> tu
         defs.append("out")
     out.append("")
 
+    for x in model.instances:  # each instance's inputs, for contracts between cuts
+        iprelude, ibody, iaccess = r.emit_cone(model.cone([x.inp]), {x.inp}, f"{x.name}Input",
+                                               ["(s : State)", "(i : Input)"], ["s", "i"])
+        out += iprelude
+        chunk_defs(iprelude)
+        out.append(f"/-- The inputs of instance `{x.origin}`. -/")
+        out.append(f"def {x.name}_input (s : State) (i : Input) : {x.model.name}.Input :=")
+        out += ibody + [f"  {iaccess[x.inp]}", ""]
+        defs.append(f"{x.name}_input")
+
+    for fname, checks, doc in (("prop", model.asserts(), "The embedded assertions"),
+                               ("assm", model.assumes(), "The embedded assumptions")):
+        if not checks:
+            continue
+        buses = [b for c in checks for b in (c.en, c.a)]
+        sinks = {p.ref.name for b in buses for p in b if p.ref and p.ref.space == "w"}
+        pprelude, pbody, paccess = r.emit_cone(model.cone(buses), sinks, fname,
+                                               ["(s : State)", "(i : Input)"], ["s", "i"])
+        r.imported = paccess
+        conj = " &&\n    ".join(f"({r.bus(c.en)} != 1#1 || {r.bus(c.a)} == 1#1)" for c in checks)
+        r.imported = {}
+        out += pprelude
+        chunk_defs(pprelude)
+        out.append(f"/-- {doc}, on the current cycle (see the manifest's `checks`). -/")
+        out.append(f"def {fname} (s : State) (i : Input) : Bool :=")
+        out += pbody + [f"  {conj}", ""]
+        defs.append(fname)
+
     out.append("def machine : Machine State Input Output := ⟨next, out⟩")
     out.append("")
     if moore:
@@ -523,6 +551,9 @@ def manifest(model: Model, namespace: str | None = None, root: str | None = None
             "memories": {m.name: m.origin for m in model.memories},
         },
         "blackbox_instances": model.blackboxes,
+        **({"checks": [{"name": c.name, "flavor": c.flavor, "origin": c.origin,
+                        **({"internal": True} if c.internal else {})} for c in model.checks]}
+           if model.checks else {}),
         "x_choices": model.xsites,
         "assumptions": model.assumptions,
         "nodes": len(model.nodes),
