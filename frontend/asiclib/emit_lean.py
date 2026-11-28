@@ -224,67 +224,52 @@ class _Render:
                 j = idx.get(r)
                 if j is not None:
                     consumers[j].append(i)
-        # the last chunk (or the caller's record) that uses each node
-        last_use = [0] * N
+        # chunk `c` exports the nodes it computes that a later chunk, or the
+        # caller's record, reads; a later chunk takes every earlier export as
+        # an argument, so each value is stored once (re-carrying values to the
+        # end made the output quadratic: sinks x chunks)
+        exports: list[list[int]] = [[] for _ in range(nchunks)]
         for i in range(N):
-            if cone[i].name in sinks:
-                last_use[i] = nchunks
-            elif consumers[i]:
-                last_use[i] = max(consumers[i]) // K
-            else:
-                last_use[i] = i // K
-        # live wires per boundary (a wire is live at boundary b if it is
-        # computed at or before chunk b and used strictly after chunk b)
-        live: list[list[int]] = [[] for _ in range(nchunks)]
-        for i in range(N):
-            for b in range(i // K, last_use[i]):
-                live[b].append(i)
+            c = i // K
+            if cone[i].name in sinks or any(j // K > c for j in consumers[i]):
+                exports[c].append(i)
 
         prelude: list[str] = []
         part_maps: list[dict[str, str]] = []
         for b in range(nchunks):
-            fields = [(cone[i].name, self.ty(cone[i])) for i in live[b]]
+            fields = [(cone[i].name, self.ty(cone[i])) for i in exports[b]]
             lines, pmap = self._carry_struct(f"{prefix}W{b}", fields)
             prelude += lines
             part_maps.append(pmap)
 
+        def at(var: str, b: int, name: str) -> str:
+            p = part_maps[b]
+            return f"{var}.{p[name]}.{name}" if name in p else f"{var}.{name}"
+
         for c in range(nchunks):
-            args = " ".join(binders)
-            if c > 0:
-                args += f" (_w : {prefix}W{c - 1})"
+            args = " ".join(binders + [f"(_w{b} : {prefix}W{b})" for b in range(c)])
             prelude.append(f"def {prefix}Chunk{c} {args} : {prefix}W{c} :=")
             lo, hi = c * K, min((c + 1) * K, N)
             self.imported = {}
-            if c > 0:
-                pmap = part_maps[c - 1]
-                for i in range(lo, hi):
-                    for r in cone[i].refs():
-                        j = idx.get(r)
-                        if j is not None and j < lo:
-                            self.imported[r] = (f"_w.{pmap[r]}.{r}" if r in pmap
-                                                else f"_w.{r}")
+            for i in range(lo, hi):
+                for r in cone[i].refs():
+                    j = idx.get(r)
+                    if j is not None and j < lo:
+                        self.imported[r] = at(f"_w{j // K}", j // K, r)
             for i in range(lo, hi):
                 prelude.append(self.node(cone[i]))
-            assigns = []
-            for i in live[c]:
-                name = cone[i].name
-                if i // K == c:
-                    val = name
-                else:
-                    p = part_maps[c - 1]
-                    val = f"_w.{p[name]}.{name}" if name in p else f"_w.{name}"
-                assigns.append((name, val))
-            prelude.append(_record(assigns, f"{prefix}W{c}"))
+            prelude.append(_record([(cone[i].name, cone[i].name) for i in exports[c]], f"{prefix}W{c}"))
             prelude.append("")
         self.imported = {}
 
         body = []
         call = " ".join(names)
         for c in range(nchunks):
-            body.append(f"  let _c{c} := {prefix}Chunk{c} " + (call if c == 0 else f"{call} _c{c - 1}"))
-        last = part_maps[-1]
-        access = {name: (f"_c{nchunks - 1}.{last[name]}.{name}" if name in last
-                         else f"_c{nchunks - 1}.{name}") for name in sinks}
+            body.append(f"  let _c{c} := {prefix}Chunk{c} {call}" + "".join(f" _c{b}" for b in range(c)))
+        access = {}
+        for name in sinks:
+            b = idx[name] // K
+            access[name] = at(f"_c{b}", b, name)
         return prelude, body, access
 
 

@@ -8,6 +8,7 @@
                                            with cuts also MCut.lean and MCutEq.lean
     asiclib cuts design.toml               prove the composed model equal to the flat one
     asiclib netlist design.toml            prove the RTL equal to its gate-level netlist
+    asiclib equiv a.toml b.toml            prove two revisions (or views) of a design equal
     asiclib prove design.toml [-o MInv.lean]  prove the embedded assertions (IC3 + Lean)
     asiclib difftest design.toml           the model against iverilog, random stimulus
 """
@@ -130,6 +131,28 @@ def cmd_gen(args) -> int:
     return 0
 
 
+def cmd_equiv(args) -> int:
+    from asiclib import revision
+    da, db = config.load(args.a), config.load(args.b)
+    if args.output:
+        out = Path(args.output)
+        a, b = revision.build_pair(da, db, args.workdir)
+        ans = args.namespace or f"Gen.{a.name}"
+        bout = out.with_name(out.stem + "RevB.lean")
+        eout = out.with_name(out.stem + "RevEq.lean")
+        g = revision.generate(a, b, ans, _lean_module(out, args.lean_root), _lean_module(bout, args.lean_root),
+                              Path(args.a).stem, Path(args.b).stem)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(g.flat_text, encoding="utf-8")
+        bout.write_text(g.comp_text, encoding="utf-8")
+        eout.write_text(g.eq_text, encoding="utf-8")
+        print(f"generated {out}, {bout} and {eout} (a_eq_b)")
+        return 0
+    result = revision.prove(da, db, args.workdir, Path(args.a).stem, Path(args.b).stem)
+    print(result.render())
+    return 0 if result.ok else 1
+
+
 def cmd_netlist(args) -> int:
     from asiclib import netlist_eq
     matches, result = netlist_eq.prove(_design(args), args.workdir)
@@ -240,6 +263,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lean-root", help="the Lean source root, for imports (default: the `lean/` above -o)")
     p.add_argument("--workdir", help="keep Yosys's script and JSON here")
     p.set_defaults(func=cmd_gen)
+
+    p = sub.add_parser("equiv", help="prove two revisions or views of a design equal (registers by name)")
+    p.add_argument("a", help="design.toml of revision A")
+    p.add_argument("b", help="design.toml of revision B (same ports)")
+    p.add_argument("-o", "--output", help="write A.lean, ARevB.lean, ARevEq.lean instead of checking")
+    p.add_argument("--namespace", help="Lean namespace (default Gen.<Name>)")
+    p.add_argument("--lean-root", help="the Lean source root, for imports")
+    p.add_argument("--workdir", help="keep Yosys output and the Lean bundle here")
+    p.set_defaults(func=cmd_equiv)
 
     p = sub.add_parser("netlist", help="prove the RTL equal to its gate-level netlist ([netlist])")
     _add_design_args(p)

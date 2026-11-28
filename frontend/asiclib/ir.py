@@ -333,13 +333,14 @@ class _Builder:
 
     def bus(self, bits, what: str) -> Bus:
         pieces: list[Piece] = []
+        xbits = 0
         for bit in bits:
             r = self.resolve(bit)
             if isinstance(r, str):
                 if r == "z":
                     raise Unsupported(f"{what}: high-impedance constant (z)")
                 if r == "x":
-                    self.xsites.append(f"{what}: constant x taken as 0")
+                    xbits += 1
                 v = 1 if r == "1" else 0
                 last = pieces[-1] if pieces else None
                 if last and last.ref is None:
@@ -353,6 +354,8 @@ class _Builder:
                     pieces[-1] = Piece(last.length + 1, ref, last.lo)
                 else:
                     pieces.append(Piece(1, ref, k))
+        if xbits:
+            self.xsites.append(f"{what}: constant x taken as 0" + (f" ({xbits} bits)" if xbits > 1 else ""))
         return pieces
 
     def node(self, name: str, width: int, op: str, args: list, origin: str = "",

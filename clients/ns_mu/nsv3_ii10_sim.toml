@@ -1,0 +1,14 @@
+# ns_mu v3 core at II = 10, simulation view (no SYNTHESIS: enable flops, no clock gates).
+[design]
+name = "nsv3_ii10"
+top = "nsv3_top_ii10"
+sources = ["../../../ns-accel/code/rtl/v3/rtl/*.sv", "../../../ns-accel/code/rtl/v3/rtl/gen/*.sv"]
+include_dirs = ["../../../ns-accel/code/rtl/v3/rtl/gen"]
+synthesis = false
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst"
+active_low = false

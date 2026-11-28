@@ -46,7 +46,7 @@ RTL ──Yosys (fixed recipe, hashed)──▶ netlist JSON ──emitter──
 | **M3** | Cuts (`keep_hierarchy`), generated wiring, and a proof that `composed_eq_flat` | **done** |
 | **M4** | Invariant certificates (PDR → Lean), plus contracts between cuts | **done** |
 | **M5** | Tier-0 equivalence: gate-level netlists with Liberty-derived cells, RTL ≡ netlist | **done** |
-| **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | next |
+| **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | in progress: clock gates done |
 | **M7** | Validation: an unrelated small design end to end; Metronome as a client (its RTL ≡ LibreLane netlist, its scenarios re-proved on the generated model) | |
 
 ## Cuts (M3)
@@ -179,6 +179,29 @@ Still open for real flows: scan flops, clock gates, multi-bit and set/reset
 flops, and macros, which must be blackboxes on both sides. Reset determinism
 (that every start state reaches one state after reset) would turn the `_from`
 form into a statement from the netlist's own power-on state.
+
+## Clock gates and design views (M6, part 1)
+
+- **Clock gates.** `[clock_gates]` declares integrated clock-gate cells by
+  their pins (`clock`, `enable`, `gated`): the ASAP7 `ICGx1_ASAP7_75t_R`, or a
+  behavioural model such as Metronome's `cfg_lgcp_beh`, which is then
+  blackboxed. A flip-flop on a gated clock is modelled on the root clock with
+  `next = en ? D : Q`. A latch-based gate passes an edge exactly when its
+  enable was high in the cycle before it. The model is fail-closed: a gated
+  clock used as data or as an output, a gate of a gated clock, or a
+  falling-edge flop on a gated clock is rejected. The model is difftested
+  against iverilog running a latch-based gate.
+- **Views.** `[design] synthesis = false` reads the RTL without the implicit
+  `SYNTHESIS` define, giving the simulation view. ns_mu uses `ifdef SYNTHESIS`
+  to choose between ICG clock gating and plain enable flops.
+- **Revision ≡ revision** (`asiclib equiv a.toml b.toml`, `asiclib.revision`)
+  is the Tier-0 equivalence of two builds with the same ports: two commits, or
+  two views of one RTL. Registers match by name, with Yosys auto-numbering
+  normalised away; memories match by name, shape and contents. The proof is
+  the generic M3/M5 one (`a_eq_b`).
+
+Latches in general, several clock domains and interface protocols are the
+rest of M6.
 
 ## Speed budget (to measure in M1)
 
