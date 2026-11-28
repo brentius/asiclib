@@ -170,11 +170,14 @@ writes `MNetlist.lean` and `MNetlistEq.lean`.
   counterpart is an error.
 - **The proof** is M3's, generalised (`cuts.emit_map_equiv`): one lemma per
   flop and per output, `model_reduce`, then `cone_eq` (`rfl` or `bv_decide`).
-  `rtl_eq_netlist_from c0` holds from every RTL start state and its image.
-  When the power-on states correspond, `rtl_eq_netlist` holds from the two
-  `init`s. With an inverted flop they do not, and that is physical: a flop's
-  power-on value is undefined. `ASIClibTest/UartNetlist.lean` re-proves the
-  UART all-bytes scenario on the netlist this way.
+  `rtl_eq_netlist_from c0` holds from every RTL start state and its image (or,
+  when synthesis merged or re-encoded registers, from every state satisfying
+  the register-correspondence invariant; see "Synthesis only preserves
+  reachable states"). When the power-on states correspond, `rtl_eq_netlist`
+  holds from the two `init`s. With an inverted flop they do not, and that is
+  physical: a flop's power-on value is undefined.
+  `ASIClibTest/UartNetlist.lean` re-proves the UART all-bytes scenario on the
+  netlist this way.
 - `examples/lib/demo.lib` is a small library for tests: ASAP7-like names, a
   QN-only flop, a clear-only flop. `examples/uart_tx/gl/` is its synthesised
   UART.
@@ -293,6 +296,59 @@ would need `abs s i`), clocks and edges other than the one modelled domain,
 and macros, which must remain blackboxes on both sides. The RTL recipe's
 `memory_dff` can still merge address registers into ROM read ports (off for
 netlist comparison with `memory -nordff`).
+
+## Synthesis only preserves reachable states (M5, Metronome v2)
+
+Proving every step lemma with `abs` on *all* RTL states does not survive real
+synthesis. Two things LibreLane did to Metronome v2 break it, and both are true
+only on reachable states, so no fixed state map commutes with the step
+everywhere:
+
+- **Merged duplicate registers.** The RTL has two identical reset
+  synchronisers (top `rst_m` → `rst_q`, and `u_cfg.rst_m` → `u_cfg.rst_s`);
+  synthesis merged each pair into one flop. `abs` maps the merged flop to one
+  copy, but the netlist logic it drives belongs to the other copy, so the step
+  lemma holds only when the copies are equal.
+- **FSM re-encoding.** LibreLane's `FSM_RECODE` turned `u_host.st` (3-bit
+  binary, five values) into five one-hot flops that kept the RTL bit names
+  `u_host.st[0]` ...: they are decoders `st == k`, not bits of `st`. A
+  400-cycle value trace did not catch a name match, because it was never
+  checked.
+
+The state map stays fixed; what changes is the hypothesis.
+
+- **Register-correspondence invariant.** `netlist_eq.invariant_candidates`
+  proposes equalities (or a bit and its complement) between a register bit
+  outside `abs`'s image and a bit inside it, for pairs that agree on every
+  cycle of the same random run (`difftest.state_trace`). The candidates are not
+  trusted: greedy Houdini uses Lean as the oracle. It assumes the conjunction,
+  proves each candidate's step (`inv s = true → c (next s i)`) and its value
+  at `init` separately (`model_reduce` + `inv_decide`), drops what Lean
+  rejects, and repeats. The survivors are emitted as `def inv` and re-proved
+  as `inv_init`/`inv_step`; every register and output lemma is stated under
+  `inv s = true`; `BoundedRefines.ofInv` (new in `ASIClib.Invariant`) then
+  gives `rtl_eq_netlist` from the two `init`s, and `rtl_eq_netlist_from c0
+  (h : inv c0 = true)` from any invariant state. With no candidates the old
+  all-states proof is emitted unchanged, so other designs' files do not move.
+- **Decoder state maps.** When a name-matched flop fails the value trace, it
+  is matched to `R == k` for the register `R` its name points at
+  (`u_host.st[3]` → `u_host.st == 3`), with `k` taken from the values the
+  register shows in the trace; `abs` reads an emitted `def` of the decoder.
+  That is the expression-valued state map of the previous section, extended.
+  An unnamed decoder flop is found by the same test over every wide register
+  (`mine` is 1 only where `R` takes one value).
+- **Fail closed, before Lean.** Every proposed match, name matches included,
+  is compared with the flop cycle by cycle on the trace (`check_matches`).
+  When every match agrees, `abs` maps each traced RTL state to the traced
+  netlist state, and the comparison is exactly the netlist flop's next against
+  the RTL's next on that state. A mismatch fails the run. A name match that is
+  wrong in a way the trace cannot see (a mutation on an unvisited path) is
+  still caught by the Lean proof.
+- **Tests.** `frontend/tests/test_netlist_reachable.py` proves a merged
+  reset-synchroniser pair end to end (the bundle contains `def inv` and
+  `BoundedRefines.ofInv`), proves a binary FSM against its one-hot recode by
+  decoder maps (including an inverted power-on flop), and shows a really
+  different netlist is FAILED.
 
 ## Speed budget (to measure in M1)
 
