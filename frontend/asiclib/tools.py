@@ -4,6 +4,9 @@ Search order for each tool: an `ASICLIB_<TOOL>` environment variable, `PATH`,
 then an OSS CAD Suite under `$ASICLIB_OSS_CAD` or `~/tools/oss-cad-suite`
 (Lake: `~/.elan/bin`). On Windows the OSS CAD Suite also needs its `lib`
 directory on `PATH`, which `run` adds.
+
+`lean_root` finds the Lean project that `lake env lean` runs in: an installed
+package is not next to the Lean sources, so `ASICLIB_LEAN_ROOT` names it.
 """
 
 from __future__ import annotations
@@ -48,6 +51,27 @@ def require(tool: str) -> Path:
     if path is None:
         raise ASIClibError(f"{tool} not found: put it on PATH or set ASICLIB_{tool.upper()}")
     return path
+
+
+def lean_root() -> Path:
+    """The Lean project to run `lake env lean` in: `$ASICLIB_LEAN_ROOT`, else the
+    source checkout. An installed package has no Lean sources next to it, so it
+    needs the variable."""
+    override = os.environ.get("ASICLIB_LEAN_ROOT")
+    if override:
+        root = Path(override).expanduser().resolve()
+        if not (root / "lakefile.toml").is_file():
+            raise ASIClibError(
+                f"ASICLIB_LEAN_ROOT={override!r} is not a Lean project: no lakefile.toml in {root}")
+        return root
+    checkout = Path(__file__).resolve().parents[2]
+    if (checkout / "lakefile.toml").is_file():
+        return checkout
+    raise ASIClibError(
+        "the ASIClib Lean library was not found. Set ASICLIB_LEAN_ROOT to an ASIClib "
+        "checkout (git clone https://github.com/brentius/asiclib.git), or to your own Lean "
+        "project whose lakefile requires ASIClib. The variable is the directory that "
+        "contains lakefile.toml.")
 
 
 def spaceless(path: str | Path) -> str:

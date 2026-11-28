@@ -363,7 +363,6 @@ def prove(design: Design, workdir=None, name: str | None = None) -> ProofResult:
 
 def check_bundle(g: Generated, workdir=None) -> ProofResult:
     from asiclib import tools
-    from asiclib.difftest import REPO
     lake = tools.require("lake")
     with tempfile.TemporaryDirectory(prefix="asiclib-cuts-") as tmp:
         work = Path(workdir).resolve() if workdir else Path(tmp)
@@ -371,7 +370,7 @@ def check_bundle(g: Generated, workdir=None) -> ProofResult:
         src = work / "CutCheck.lean"
         src.write_text(bundle(g), encoding="utf-8")
         t0 = time.monotonic()
-        result = tools.run([lake, "env", "lean", src], REPO, timeout=3600)
+        result = tools.run([lake, "env", "lean", src], tools.lean_root(), timeout=3600)
         dt = time.monotonic() - t0
     ok = result.returncode == 0 and "error" not in result.stdout
     return ProofResult(ok, len(match_state(g.flat, g.comp)), len(g.flat.outputs), dt, result.stdout)

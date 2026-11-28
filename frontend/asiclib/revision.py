@@ -105,7 +105,6 @@ def generate(a: Model, b: Model, ans: str, amod: str | None = None, bmod: str | 
 def prove(da: Design, db: Design, workdir=None, label_a: str = "A", label_b: str = "B",
           timeout: float = 7200) -> ProofResult:
     from asiclib import tools
-    from asiclib.difftest import REPO
     a, b = build_pair(da, db, workdir)
     g = generate(a, b, f"RevCheck.{a.name}", label_a=label_a, label_b=label_b)
     with tempfile.TemporaryDirectory(prefix="asiclib-rev-") as tmp:
@@ -114,7 +113,7 @@ def prove(da: Design, db: Design, workdir=None, label_a: str = "A", label_b: str
         src = work / "RevCheck.lean"
         src.write_text(bundle(g), encoding="utf-8")
         t0 = time.monotonic()
-        result = tools.run([tools.require("lake"), "env", "lean", src], REPO, timeout=timeout)
+        result = tools.run([tools.require("lake"), "env", "lean", src], tools.lean_root(), timeout=timeout)
         dt = time.monotonic() - t0
     ok = result.returncode == 0 and "error" not in result.stdout
     return ProofResult(ok, len(match(a, b)), len(a.outputs), dt, result.stdout, "a_eq_b",

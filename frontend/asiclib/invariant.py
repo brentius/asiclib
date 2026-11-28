@@ -287,7 +287,6 @@ class ProveResult:
 
 def prove(model: Model, workdir=None, timeout: float = 600) -> ProveResult:
     """Find an invariant for `model`'s assertions and check the certificate with Lean."""
-    from asiclib.difftest import REPO
     with tempfile.TemporaryDirectory(prefix="asiclib-inv-") as tmp:
         work = Path(workdir).resolve() if workdir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
@@ -306,7 +305,7 @@ def prove(model: Model, workdir=None, timeout: float = 600) -> ProveResult:
         text = "\n".join(l for l in mtext.splitlines() if l.startswith("import ")) + "\n" + "\n".join(bundle)
         src = work / "InvCheck.lean"
         src.write_text(text, encoding="utf-8")
-        r = tools.run([tools.require("lake"), "env", "lean", src], REPO, timeout=3600)
+        r = tools.run([tools.require("lake"), "env", "lean", src], tools.lean_root(), timeout=3600)
         ok = r.returncode == 0 and "error" not in r.stdout
         return ProveResult("proved" if ok else "lean-failed", res.engine, res.invariant, cert,
                            time.monotonic() - t0, r.stdout + "\n" + res.log)

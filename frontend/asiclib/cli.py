@@ -55,6 +55,14 @@ def cmd_doctor(args) -> int:
     return 0 if ok else 1
 
 
+def cmd_init(args) -> int:
+    from asiclib import scaffold
+    path = scaffold.init(args.directory, top=args.top, sources=args.sources, clock=args.clock,
+                         reset=args.reset, active_low=args.active_low, force=args.force)
+    print(f"wrote {path}")
+    return 0
+
+
 def cmd_elaborate(args) -> int:
     netlist = elaborate(_design(args), args.workdir)
     out = Path(args.output)
@@ -245,6 +253,21 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("doctor", help="check the external tools").set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("init", help="scaffold a design.toml for an existing RTL project")
+    p.add_argument("directory", nargs="?", default=".", help="project directory (default .)")
+    p.add_argument("--top", help="top module (inferred when exactly one is uninstantiated)")
+    p.add_argument("--sources", action="extend", nargs="+", metavar="GLOB",
+                   help="Verilog source globs, relative to DIR (one or more; inferred if omitted)")
+    p.add_argument("--clock", help="clock port (inferred from the top's inputs)")
+    p.add_argument("--reset", help="reset port (inferred from the top's inputs)")
+    active = p.add_mutually_exclusive_group()
+    active.add_argument("--active-low", dest="active_low", action="store_true", default=None,
+                        help="reset is active low (default: from the reset's name)")
+    active.add_argument("--active-high", dest="active_low", action="store_false", default=None,
+                        help="reset is active high")
+    p.add_argument("--force", action="store_true", help="overwrite an existing design.toml")
+    p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("elaborate", help="run the normalising Yosys recipe")
     _add_design_args(p)

@@ -27,7 +27,7 @@ from asiclib.config import Design
 from asiclib.errors import ASIClibError
 from asiclib.ir import Model
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[2]  # the source checkout; tools.lean_root() at run time
 
 
 @dataclass
@@ -133,7 +133,7 @@ def run_lean(model: Model, rows: list[list[int]], work: Path, timeout: float = 9
     src = work / "DiffTest.lean"
     src.write_text(emit_lean.emit(model, ns) + _lean_main(model, ns), encoding="utf-8")
     text = "".join("c " + " ".join(map(str, row)) + "\n" for row in rows)
-    result = tools.run([lake, "env", "lean", "--run", src], REPO, input=text, timeout=timeout)
+    result = tools.run([lake, "env", "lean", "--run", src], tools.lean_root(), input=text, timeout=timeout)
     if result.returncode != 0:
         raise ASIClibError(f"the Lean model failed to run:\n{result.stdout.strip()[-3000:]}")
     return [l.split()[1:] for l in result.stdout.splitlines() if l.startswith("@out")]
@@ -383,7 +383,7 @@ def state_trace(model: Model, rows: list[list[int]], work: Path) -> list[dict[st
     src = work / f"StateTrace{model.name}.lean"
     src.write_text(emit_lean.emit(model, ns) + _lean_state_main(model, ns), encoding="utf-8")
     text = "".join("c " + " ".join(map(str, row)) + "\n" for row in rows)
-    result = tools.run([lake, "env", "lean", "--run", src], REPO, input=text)
+    result = tools.run([lake, "env", "lean", "--run", src], tools.lean_root(), input=text)
     if result.returncode != 0:
         raise ASIClibError(f"the Lean model failed to run:\n{result.stdout.strip()[-3000:]}")
     out = []

@@ -233,7 +233,6 @@ def generate(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist, rns: 
 
 def prove(design: Design, workdir=None) -> tuple[list[FlopMatch], ProofResult]:
     from asiclib import tools
-    from asiclib.difftest import REPO
     rtl, rtl_net, gate, gate_net = build_pair(design, None, workdir)
     matches = match_flops(rtl, rtl_net, gate, gate_net, design, workdir)
     g = generate(rtl, rtl_net, gate, gate_net, f"GlCheck.{rtl.name}", matches=matches)
@@ -243,7 +242,7 @@ def prove(design: Design, workdir=None) -> tuple[list[FlopMatch], ProofResult]:
         src = work / "GlCheck.lean"
         src.write_text(bundle(g), encoding="utf-8")
         t0 = time.monotonic()
-        result = tools.run([tools.require("lake"), "env", "lean", src], REPO, timeout=7200)
+        result = tools.run([tools.require("lake"), "env", "lean", src], tools.lean_root(), timeout=7200)
         dt = time.monotonic() - t0
     ok = result.returncode == 0 and "error" not in result.stdout
     return matches, ProofResult(ok, len(matches), len(rtl.outputs), dt, result.stdout, "rtl_eq_netlist",

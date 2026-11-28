@@ -65,11 +65,32 @@ Most of the Lean layer is lifted from the Metronome chip's verification and made
 generic. [docs/HARVEST.md](docs/HARVEST.md) records what came from where, and
 how Metronome becomes a client.
 
+## Install
+
+```text
+pip install .            # or: pip install -e . from a checkout
+```
+
+The install provides the `asiclib` console script (and `python -m asiclib`). The
+commands that use Yosys, iverilog or Lean still need those tools on `PATH` (or
+in the OSS CAD Suite); `asiclib doctor` lists what it finds.
+
+To start from an existing RTL project, scaffold a commented `design.toml`:
+
+```text
+asiclib init rtl_project                       # infer top, clock and reset
+asiclib init rtl_project --top my_top --sources "rtl/*.v"
+```
+
+`init` reads only module headers and ports (no Yosys) and refuses to overwrite
+an existing `design.toml` unless given `--force`.
+
 ## Quick start
 
 Needs Python ≥ 3.11, Yosys (the OSS CAD Suite; `prove` also uses its `pono`) and Lean via elan.
 
 ```text
+asiclib init rtl_project                         # scaffold a design.toml from the RTL
 asiclib doctor                                   # or: python -m asiclib doctor
 asiclib inventory examples/uart_tx/design.toml
 asiclib inventory --top my_top -I rtl rtl/*.v    # without a design.toml
@@ -82,7 +103,35 @@ python -m pytest                                 # frontend tests
 ```
 
 Run from a checkout without installing: `PYTHONPATH=frontend python -m asiclib …`,
-or install with `pip install -e .`.
+or install with `pip install .` / `pip install -e .`.
+
+### Use ASIClib from another Lean project
+
+The Lean package is named `asiclib` in [lakefile.toml](lakefile.toml); it
+provides the `ASIClib` (proved) and `ASIClibTest` (smoke test) libraries. Add it
+as a Lake requirement:
+
+```toml
+[[require]]
+name = "asiclib"
+git = "https://github.com/brentius/asiclib.git"
+rev = "main"      # pin a tag or commit for reproducibility
+```
+
+Then run `lake update` and `import ASIClib.Machine` (or `ASIClib.Invariant`,
+`ASIClib.Equiv`, …).
+
+The Python frontend runs `lake env lean` inside a Lean project. Installed
+outside this checkout there are no Lean sources next to the package, so set
+`ASICLIB_LEAN_ROOT` to this repository, or to your own project (the directory
+containing `lakefile.toml`) that requires ASIClib:
+
+```text
+export ASICLIB_LEAN_ROOT=/path/to/asiclib
+```
+
+Without it, commands that check Lean output fail with an explanation of how to
+set it.
 
 ### What a test-turned-theorem looks like
 
