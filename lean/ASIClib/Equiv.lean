@@ -50,6 +50,25 @@ theorem shiftLeft_toNat {w v : Nat} (x : BitVec w) (y : BitVec v) : x <<< y.toNa
 theorem ushiftRight_toNat {w v : Nat} (x : BitVec w) (y : BitVec v) : x >>> y.toNat = x >>> y :=
   (BitVec.ushiftRight_eq' x y).symm
 
+/-- `$shiftx` without the intermediate width `max y n`: `bv_decide` cannot
+bit-blast a `setWidth` to a width that is not a numeral (a ROM lookup is a
+`$shiftx` on a wide constant). -/
+theorem shiftx_free (sb : Bool) (y : Nat) {n m : Nat} (a : BitVec n) (b : BitVec m) :
+    shiftx sb y a b =
+      if sb && b.msb then (a.setWidth y) <<< (-b).toNat else (a >>> b.toNat).setWidth y := by
+  simp only [shiftx, truncF_eq, shlF_eq, negF_eq]
+  split
+  · ext j hj
+    simp [BitVec.getElem_setWidth, BitVec.getLsbD_shiftLeft, BitVec.getElem_shiftLeft, BitVec.getLsbD_setWidth]
+    cases ha : a.getLsbD (j - (2 ^ m - b.toNat) % 2 ^ m)
+    · simp
+    · have := BitVec.lt_of_getLsbD ha
+      have : j < max y n := by omega
+      simp_all; omega
+  · ext j hj
+    simp [BitVec.getElem_setWidth, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_setWidth]
+    intro ha; have := BitVec.lt_of_getLsbD ha; omega
+
 end ASIClib.Cells
 
 attribute [cells_bv] ASIClib.Cells.arst
@@ -64,7 +83,7 @@ attribute [cells_bv] ASIClib.Cells.arst
   ASIClib.Cells.reduceAnd ASIClib.Cells.reduceOr ASIClib.Cells.reduceBool
   ASIClib.Cells.logicNot ASIClib.Cells.logicAnd ASIClib.Cells.logicOr
   ASIClib.Cells.shl ASIClib.Cells.sshl ASIClib.Cells.shr ASIClib.Cells.sshr
-  ASIClib.Cells.shift ASIClib.Cells.shiftx ASIClib.Cells.sshrF ASIClib.Cells.shrN
+  ASIClib.Cells.shift ASIClib.Cells.shiftx_free ASIClib.Cells.sshrF ASIClib.Cells.shrN
   ASIClib.Cells.ofNatF_eq ASIClib.Cells.lit_eq ASIClib.Cells.zeroF_eq ASIClib.Cells.addF_eq
   ASIClib.Cells.subF_eq ASIClib.Cells.mulF_eq ASIClib.Cells.negF_eq ASIClib.Cells.notF_eq
   ASIClib.Cells.allOnesF_eq ASIClib.Cells.truncF_eq ASIClib.Cells.sliceF_eq
@@ -83,7 +102,8 @@ macro "cells_simp?" : tactic => `(tactic| try simp only [cells_bv])
 at reducible transparency, so a mismatch fails fast), otherwise `bv_decide`. -/
 macro "cone_eq" : tactic => `(tactic| first
   | with_reducible rfl
-  | (cells_simp; all_goals bv_decide))
+  | (cells_simp; all_goals bv_decide)
+  | (simp only [ASIClib.Cells.pmux, Nat.fold_succ, Nat.fold_zero, cells_bv]; all_goals bv_decide))
 
 namespace ASIClib.Equiv
 
