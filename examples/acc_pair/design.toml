@@ -1,0 +1,14 @@
+[design]
+name = "acc_pair"
+top = "acc_pair"
+sources = ["rtl/acc_pair.v"]
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst_n"
+active_low = true
+
+[cuts]
+modules = ["acc"]

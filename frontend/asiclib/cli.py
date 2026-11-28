@@ -4,13 +4,16 @@
     asiclib elaborate design.toml -o net.json
     asiclib inventory design.toml [--json]
     asiclib inventory --top T a.v b.v      (no design.toml)
-    asiclib gen design.toml -o M.lean      emit the Lean model (and M.manifest.json)
+    asiclib gen design.toml -o M.lean      emit the Lean model (and M.manifest.json);
+                                           with cuts also MCut.lean and MCutEq.lean
+    asiclib cuts design.toml               prove the composed model equal to the flat one
     asiclib difftest design.toml           the model against iverilog, random stimulus
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 from pathlib import Path
 import sys
@@ -68,25 +71,65 @@ def cmd_inventory(args) -> int:
     return 0
 
 
+def _lean_module(path: Path, root: str | None) -> str:
+    """The Lean module name of `path`: relative to `root`, or to the nearest `lean/` above it."""
+    path = path.resolve()
+    if root:
+        base = Path(root).resolve()
+    else:
+        base = next((p for p in path.parents if p.name == "lean"), path.parent)
+    try:
+        rel = path.with_suffix("").relative_to(base)
+    except ValueError as exc:
+        raise ASIClibError(f"{path} is not under the Lean root {base} (set --lean-root)") from exc
+    return ".".join(rel.parts)
+
+
 def cmd_gen(args) -> int:
-    from asiclib import emit_lean, ir
+    from asiclib import cuts, emit_lean, ir
     design = _design(args)
-    model = ir.build(elaborate(design, args.workdir), design, args.name)
+    if design.cuts and not args.flat:
+        flat, comp = cuts.build_both(design, args.name, args.workdir)
+    else:
+        flat, comp = ir.build(elaborate(dataclasses.replace(design, cuts=[]), args.workdir),
+                              design, args.name), None
+    model = flat
     out = Path(args.output or f"{model.name}.lean")
     man = out.with_suffix(".manifest.json")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(emit_lean.emit(model, args.namespace, man.name), encoding="utf-8")
-    man.write_text(emit_lean.manifest_json(model, args.namespace, design.root), encoding="utf-8")
+    fns = args.namespace or f"Gen.{model.name}"
+    out.write_text(emit_lean.emit(model, fns, man.name), encoding="utf-8")
+    man.write_text(emit_lean.manifest_json(model, fns, design.root), encoding="utf-8")
     print(f"generated {out} ({len(model.inputs)} inputs, {len(model.states)} registers, "
           f"{len(model.memories)} memories, {len(model.nodes)} nodes, "
           f"{len(model.xsites)} x-choices); manifest {man}")
+    if comp is not None:
+        fmod = _lean_module(out, args.lean_root)
+        cout = out.with_name(out.stem + "Cut.lean")
+        eout = out.with_name(out.stem + "CutEq.lean")
+        g = cuts.generate(model, comp, fns, man.name, fmod, _lean_module(cout, args.lean_root))
+        cout.write_text(g.comp_text, encoding="utf-8")
+        eout.write_text(g.eq_text, encoding="utf-8")
+        print(f"generated {cout} ({len(comp.instances)} cut instances of "
+              f"{sorted({m.top for m in comp.submodels()})}) and {eout} (composed_eq_flat)")
     return 0
+
+
+def cmd_cuts(args) -> int:
+    from asiclib import cuts
+    result = cuts.prove(_design(args), args.workdir)
+    print(result.render())
+    return 0 if result.ok else 1
 
 
 def cmd_difftest(args) -> int:
     from asiclib import difftest, ir
     design = _design(args)
-    model = ir.build(elaborate(design, args.workdir), design)
+    if args.cut:
+        from asiclib import cuts
+        model = cuts.build_both(design, workdir=args.workdir)[1]
+    else:
+        model = ir.build(elaborate(dataclasses.replace(design, cuts=[]), args.workdir), design)
     result = difftest.difftest(design, model, args.cycles, args.seed, args.workdir)
     print(f"difftest {model.top} (seed {args.seed}): {result.render()}")
     return 0 if result.ok else 1
@@ -117,12 +160,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-o", "--output", help="the .lean file (default <Name>.lean)")
     p.add_argument("--name", help="model name (default from the top module)")
     p.add_argument("--namespace", help="Lean namespace (default Gen.<Name>)")
+    p.add_argument("--flat", action="store_true", help="ignore the design's cuts")
+    p.add_argument("--lean-root", help="the Lean source root, for imports (default: the `lean/` above -o)")
     p.add_argument("--workdir", help="keep Yosys's script and JSON here")
     p.set_defaults(func=cmd_gen)
+
+    p = sub.add_parser("cuts", help="prove the composed (cut) model equal to the flat model")
+    _add_design_args(p)
+    p.add_argument("--workdir", help="keep the generated Lean bundle here")
+    p.set_defaults(func=cmd_cuts)
 
     p = sub.add_parser("difftest", help="compare the generated model with iverilog on random stimulus")
     _add_design_args(p)
     p.add_argument("--cycles", type=int, default=500)
+    p.add_argument("--cut", action="store_true", help="test the composed (cut) model instead")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--workdir", help="keep the generated testbench, Lean file and Yosys output here")
     p.set_defaults(func=cmd_difftest)

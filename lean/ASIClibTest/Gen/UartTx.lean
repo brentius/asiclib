@@ -22,7 +22,7 @@ structure Input where
   data : BitVec 8
 deriving DecidableEq, Repr, Inhabited
 
-/-- Registers and memories. -/
+/-- Registers, memories and cut instances. -/
 structure State where
   tx : BitVec 1
   frame : BitVec 10

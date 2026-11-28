@@ -64,6 +64,7 @@ class Signal:
 class StateVar(Signal):
     init: int = 0
     next: str | None = None  # node name computing the next value
+    cell: str = ""           # the netlist cell (read-port registers: `<memory cell>#rd<k>`)
 
 
 @dataclass
@@ -75,15 +76,29 @@ class Memory:
     offset: int
     init: list[int]
     next: str | None = None
+    cell: str = ""
+
+
+@dataclass
+class Instance:
+    """An instance of a cut module: its own model, called from the parent's step."""
+    name: str            # the parent's State field
+    origin: str          # the instance name in the netlist
+    model: "Model"
+    inp: str = ""        # node building the instance's Input record
+    outp: str = ""       # node computing its Output record
+    next: str | None = None  # node computing its next State
 
 
 @dataclass
 class Node:
     name: str
-    width: int          # 0 for memory-valued nodes
-    op: str             # a Cells function, "bus", "arst", "memRead", "memWrite"
-    args: list          # Bus | str | int | bool, by op
+    width: int          # 0 for memory- and record-valued nodes
+    op: str             # a Cells function, "bus", "arst", "memRead", "memWrite";
+                        # for cut instances "cutIn", "cutOut", "cutNext", "field"
+    args: list          # Bus | str | int | bool | Ref | Instance, by op
     origin: str = ""
+    ty: str | None = None  # the Lean type of a record-valued node (cut instances)
 
     def refs(self) -> set[str]:
         out = set()
@@ -111,6 +126,7 @@ class Model:
     assumptions: list[str] = field(default_factory=list)
     negedge: bool = False                 # registers trigger on the falling clock edge
     blackboxes: dict[str, list[str]] = field(default_factory=dict)  # kind -> instance order
+    instances: list[Instance] = field(default_factory=list)
 
     def node(self, name: str) -> Node:
         return self._index[name]
@@ -133,6 +149,26 @@ class Model:
             need.add(name)
             stack += self._index[name].refs()
         return [n for n in self.nodes if n.name in need]
+
+    def moore(self) -> bool:
+        """No output depends combinationally on an input."""
+        buses = [b for _, b in self.outputs]
+        for n in self.cone(buses):
+            for a in n.args:
+                if isinstance(a, list) and any(p.ref is not None and p.ref.space == "i" for p in a):
+                    return False
+                if isinstance(a, Ref) and a.space == "i":
+                    return False
+        return not any(p.ref is not None and p.ref.space == "i" for b in buses for p in b)
+
+    def submodels(self) -> list["Model"]:
+        """Every cut model below this one, each once, leaves first."""
+        out: list[Model] = []
+        for inst in self.instances:
+            for m in inst.model.submodels() + [inst.model]:
+                if all(m is not o for o in out):
+                    out.append(m)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -207,11 +243,16 @@ def _bits_value(text: str, what: str, xsites: list[str]) -> int:
 
 
 class _Builder:
-    def __init__(self, netlist: Netlist, design: Design | None, name: str):
+    def __init__(self, netlist: Netlist, design: Design | None, name: str,
+                 module: str | None = None, cache: dict | None = None):
         self.net = netlist
-        self.mod: Module = netlist.top_module
+        self.mod: Module = netlist.modules[module] if module else netlist.top_module
+        self.is_top = module is None or module == netlist.top
         self.design = design
         self.name = name
+        # cut models built so far, by module; shared by the whole hierarchy
+        self.cache: dict[str, Model] = cache if cache is not None else {}
+        self.instances: list[Instance] = []
         # Separate pools: fields of different structures may share a name;
         # `let` names must avoid the binders `s` and `i`.
         self.in_names, self.st_names, self.out_names, self.names = Names(), Names(), Names(), Names()
@@ -281,8 +322,9 @@ class _Builder:
                     pieces.append(Piece(1, ref, k))
         return pieces
 
-    def node(self, name: str, width: int, op: str, args: list, origin: str = "") -> Node:
-        n = Node(name, width, op, args, origin)
+    def node(self, name: str, width: int, op: str, args: list, origin: str = "",
+             ty: str | None = None) -> Node:
+        n = Node(name, width, op, args, origin, ty)
         self.nodes[name] = n
         return n
 
@@ -305,12 +347,19 @@ class _Builder:
         for c in self.mod.cells.values():
             if c.type in ("$dff", "$adff"):
                 found.add(c.connections["CLK"][0])
+            elif c.type in self.cuts:
+                sub = self.cuts[c.type]
+                if sub.clock is not None:
+                    bits = c.connections.get(sub.clock, ())
+                    if len(bits) != 1 or isinstance(bits[0], str):
+                        raise Unsupported(f"instance {c.name}: clock pin {sub.clock} is not driven by a net")
+                    found.add(bits[0])
             elif c.type == "$mem_v2":
                 for port, enable in (("WR_CLK", "WR_CLK_ENABLE"), ("RD_CLK", "RD_CLK_ENABLE")):
                     for j, bit in enumerate(c.connections[port]):
                         if (c.param(enable) >> j) & 1:
                             found.add(bit)
-        if self.design and self.design.clock:
+        if self.design and self.design.clock and self.is_top:
             port = self.mod.ports.get(self.design.clock)
             if port is None or port.width != 1:
                 raise ASIClibError(f"clock {self.design.clock!r} is not a 1-bit port of {self.mod.name}")
@@ -321,7 +370,7 @@ class _Builder:
             return want
         if len(found) > 1:
             raise Unsupported(f"{len(found)} clock nets ({sorted(self.netname(b) for b in found)}); "
-                              f"M1 models one clock domain")
+                              f"one clock domain is modelled")
         return next(iter(found)) if found else None
 
     def build(self):
@@ -329,6 +378,15 @@ class _Builder:
         for p in mod.ports.values():
             if p.direction == "inout":
                 raise Unsupported(f"inout port {p.name}")
+        # cut modules first: their clocks and edges join this module's
+        self.cuts: dict[str, Model] = {}
+        for c in mod.cells.values():
+            target = self.net.modules.get(c.type)
+            if target is not None and not target.blackbox and c.type not in self.cuts:
+                if not _kept(target):
+                    raise Unsupported(f"instance {c.name} of {c.type} was not flattened "
+                                      f"(only cut modules and declared blackboxes may remain)")
+                self.cuts[c.type] = self.cut_model(target)
         clk_bit = self.clock()
         self.clock_name = None
         polarity = set()  # every clocked element, registers and memory ports alike
@@ -340,6 +398,8 @@ class _Builder:
                     for j in range(c.param(f"{port}_PORTS")):
                         if (c.param(f"{port}_CLK_ENABLE") >> j) & 1:
                             polarity.add((c.param(f"{port}_CLK_POLARITY") >> j) & 1)
+            elif c.type in self.cuts and self.cuts[c.type].clock is not None:
+                polarity.add(0 if self.cuts[c.type].negedge else 1)
         if len(polarity) > 1:
             raise Unsupported("registers or memory ports on both clock edges; the model has one edge")
         self.edge = 0 if polarity == {0} else 1
@@ -364,7 +424,7 @@ class _Builder:
         clocked_bbs: set[str] = set()
         groups: dict[str, list[Cell]] = defaultdict(list)
         for c in mod.cells.values():
-            if c.internal:
+            if c.internal or c.type in self.cuts:
                 continue
             target = self.net.modules.get(c.type)
             if target is None or not target.blackbox:
@@ -407,10 +467,14 @@ class _Builder:
                 self.memory(c, clk_bit)
             elif c.type == "$mem":
                 raise Unsupported(f"{_where(c)}: run `memory_collect` (expected $mem_v2)")
+        for c in mod.cells.values():
+            if c.type in self.cuts:
+                self.instance(c, self.cuts[c.type], clk_bit)
 
         # combinational cells: claim outputs first, fill arguments after
         for c in mod.cells.values():
-            if not c.internal or c.type in ("$dff", "$adff", "$mem_v2") or c.type in IGNORED:
+            if (not c.internal or c.type in self.cuts or c.type in ("$dff", "$adff", "$mem_v2")
+                    or c.type in IGNORED):
                 continue
             if c.type in ALIASES:
                 self.alias_cell(c)
@@ -427,6 +491,12 @@ class _Builder:
         # the clock is not data
         if clk_bit is not None:
             for c in mod.cells.values():
+                if c.type in self.cuts:
+                    sub = self.cuts[c.type]
+                    for port, bits in c.connections.items():
+                        if clk_bit in bits and port != sub.clock and c.port_directions.get(port) == "input":
+                            raise Unsupported(f"the clock is used as data by instance {c.name} port {port}")
+                    continue
                 if not c.internal:
                     continue  # blackbox pins: handled above
                 for port, bits in c.connections.items():
@@ -454,14 +524,75 @@ class _Builder:
         self.assumptions.insert(0, "one clock edge per step; inputs change only just after an edge")
         return Model(self.name, mod.name, self.net.digest, self.net.script, self.clock_name,
                      self.inputs, self.outputs, self.states, self.memories, self.order(),
-                     self.xsites, self.assumptions, polarity == {0}, self.blackbox_order)
+                     self.xsites, self.assumptions, polarity == {0}, self.blackbox_order,
+                     self.instances)
+
+    # -- cuts -------------------------------------------------------------------
+
+    def cut_model(self, target: Module) -> Model:
+        if target.name in self.cache:
+            return self.cache[target.name]
+        base = (str(target.attributes.get("hdlname", "")) or target.name).lstrip("\\")
+        taken = {m.name for m in self.cache.values()} | {self.name}
+        name, k = model_name(base), 1
+        while name in taken or name in LEAN_KEYWORDS:
+            k += 1
+            name = f"{model_name(base)}{k}"
+        sub = _Builder(self.net, self.design, name, target.name, self.cache).build()
+        self.names.used.add(name)  # `let` names must not shadow the sub-namespace
+        if sub.blackboxes:
+            raise Unsupported(f"cut module {target.name} contains blackboxes "
+                              f"({sorted(sub.blackboxes)}); declare them in the parent instead")
+        self.cache[target.name] = sub
+        return sub
+
+    def instance(self, c: Cell, sub: Model, clk_bit) -> None:
+        name = self.st_names.fresh(c.name)
+        inst = Instance(name, c.name, sub)
+        self.instances.append(inst)
+        w = f"instance {c.name} ({sub.top})"
+        out_node = self.names.fresh(f"{name}_out")
+        inst.outp = out_node
+        for sig, _ in sub.outputs:
+            bits = c.connections.get(sig.origin)
+            if not bits:
+                continue  # unconnected
+            if len(bits) != sig.width:
+                raise ASIClibError(f"{w}: port {sig.origin} has {len(bits)} bits, expected {sig.width}")
+            f = self.names.fresh(f"{name}_{sig.name}")
+            self.drive(bits, Ref("w", f), f"{w} output {sig.origin}")
+            self.node(f, sig.width, "field", [Ref("w", out_node), sig.name], w)
+        inst.inp = self.names.fresh(f"{name}_in")
+
+        def fill(c=c, inst=inst, sub=sub):
+            buses = []
+            for sig in sub.inputs:
+                bits = c.connections.get(sig.origin)
+                if not bits:
+                    self.xsites.append(f"{w}: unconnected input {sig.origin} taken as 0")
+                    buses.append([Piece(sig.width, None, 0, 0)])
+                    continue
+                if len(bits) != sig.width:
+                    raise ASIClibError(f"{w}: port {sig.origin} has {len(bits)} bits, expected {sig.width}")
+                buses.append(self.bus(bits, f"{w} input {sig.origin}"))
+            self.node(inst.inp, 0, "cutIn", [inst, *buses], w, f"{sub.name}.Input")
+            st = Ref("s", inst.name)
+            args = [inst, st] if sub.moore() else [inst, st, Ref("w", inst.inp)]
+            self.node(inst.outp, 0, "cutOut", args, w, f"{sub.name}.Output")
+            nxt = self.fresh_wire("n")
+            self.node(nxt, 0, "cutNext", [inst, st, Ref("w", inst.inp)], w, f"{sub.name}.State")
+            inst.next = nxt
+        self.deferred.append(fill)
+        self.xsites += [f"{c.name}: {x}" for x in sub.xsites]
+        self.assumptions += [f"{c.name}: {a}" for a in sub.assumptions
+                             if not a.startswith("one clock edge per step")]
 
     def register(self, c: Cell) -> None:
         q, width = c.connections["Q"], c.param("WIDTH")
         origin = self.public_name(q) or c.name
         name = self.st_names.fresh(origin)
         init = self.init_of(q, origin)
-        var = StateVar(name, width, origin, init)
+        var = StateVar(name, width, origin, init, cell=c.name)
         self.states.append(var)
         if c.type == "$dff":
             self.drive(q, Ref("s", name), _where(c))
@@ -509,7 +640,7 @@ class _Builder:
             bits = "".join("1" if ch == "1" else "0" for ch in init_text)
             value = int(bits, 2)
             words = [(value >> (k * width)) & ((1 << width) - 1) for k in range(size)]
-        mem = Memory(name, origin, size, width, offset, words)
+        mem = Memory(name, origin, size, width, offset, words, cell=c.name)
         self.memories.append(mem)
         n_rd, n_wr = p("RD_PORTS"), p("WR_PORTS")
         conn = c.connections
@@ -524,7 +655,7 @@ class _Builder:
                     str(c.parameters[param])[::-1][k * width:(k + 1) * width][::-1] or "0",
                     f"{origin} read port {k} {param}", self.xsites)
                 reg = StateVar(self.st_names.fresh(f"{name}_rd{k}"), width, f"{origin} read port {k}",
-                               word("RD_INIT_VALUE"))
+                               word("RD_INIT_VALUE"), cell=f"{c.name}#rd{k}")
                 self.states.append(reg)
                 arst = conn["RD_ARST"][k] != "0"
                 if arst:  # visible value while reset is asserted: like a $adff
@@ -697,10 +828,15 @@ class _Builder:
         return out
 
 
+def _kept(m: Module) -> bool:
+    return str(m.attributes.get("keep_hierarchy", "0")).strip("0") != ""
+
+
 def model_name(top: str) -> str:
     return "".join(part[:1].upper() + part[1:] for part in re.split(r"[^A-Za-z0-9]+", top) if part) or "Top"
 
 
 def build(netlist: Netlist, design: Design | None = None, name: str | None = None) -> Model:
+    """The model of the top module; cut modules become `Model.instances`."""
     b = _Builder(netlist, design, name or model_name(netlist.top))
     return b.build()

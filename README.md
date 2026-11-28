@@ -22,7 +22,7 @@ takes intent from wherever that intent already lives:
 
 ## Status
 
-**M0 (skeleton), M1 (emitter) and M2 (cell semantics + differential tests) are done.** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
+**M0 (skeleton), M1 (emitter), M2 (cell semantics + differential tests) and M3 (cuts, with a proof that the composed model equals the flat one) are done.** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
 
 - **Lean library** (`lean/ASIClib/`). Built and kernel-checked. The generic
   theorems use only `propext` and `Quot.sound`.
@@ -34,6 +34,10 @@ takes intent from wherever that intent already lives:
     handshakes.
   - `Refine`: optional refinement. `BoundedRefines`, plus a step `Simulation`
     that produces one, lets a fast reference model stand in for a slow one.
+  - `Cells`: the meaning of every Yosys word-level cell, on fast compiled
+    primitives that are each proved equal to core `BitVec`.
+  - `Equiv`: tactics for equivalence proofs between generated models
+    (`model_reduce`, `cells_simp`, `cone_eq`, with `bv_decide`).
   - `Expect`/`Stim`: output predicates and stimulus builders (UART frames,
     Manchester, clocked buses, open-drain lines, golden waveforms).
 - **Frontend** (`frontend/asiclib/`):
@@ -43,6 +47,9 @@ takes intent from wherever that intent already lives:
     formal cells) against the subset the M1/M2 emitter will support.
   - `asiclib gen` emits the Lean model; `asiclib difftest` compares it with
     iverilog on random stimulus.
+  - With `[cuts]`, `gen` also emits the composed model and a proof that it equals
+    the flat model; `asiclib cuts` checks that proof (see
+    [docs/PLAN.md](docs/PLAN.md#cuts-m3)).
 
 Most of the Lean layer is lifted from the Metronome chip's verification and made
 generic. [docs/HARVEST.md](docs/HARVEST.md) records what came from where, and
@@ -56,6 +63,8 @@ Needs Python ≥ 3.11, Yosys (the OSS CAD Suite) and Lean via elan.
 asiclib doctor                                   # or: python -m asiclib doctor
 asiclib inventory examples/uart_tx/design.toml
 asiclib inventory --top my_top -I rtl rtl/*.v    # without a design.toml
+asiclib gen examples/acc_pair/design.toml -o lean/ASIClibTest/Gen/AccPair.lean
+asiclib cuts examples/acc_pair/design.toml       # composed_eq_flat, checked by Lean
 lake build                                       # the Lean library and smoke tests
 python -m pytest                                 # frontend tests
 ```

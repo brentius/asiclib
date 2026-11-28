@@ -43,11 +43,53 @@ RTL ──Yosys (fixed recipe, hashed)──▶ netlist JSON ──emitter──
 | **M0** | Skeleton, plus the generic Lean layer lifted from Metronome (Machine, Protocol, Scenario, Loop, Refine, Expect), the inventory, a UART example, tests | **done** |
 | **M1** | Emitter for the flat model: bit-level IR (arbitrary slices and concatenations), `Gen.Input`/`State`/`Output`/`init`/`step`/`out`, fail-closed rejections; first generated model is `examples/uart_tx` | **done** |
 | **M2** | `ASIClib.Cells`: every word-level cell with Yosys's signedness and width rules, `$mem_v2`, and differential tests against iverilog (per cell and per design) | **done** |
-| **M3** | Cuts (`keep_hierarchy`), generated wiring, and a proof that `composed_eq_flat` | next |
-| **M4** | Invariant certificates (PDR → Lean), plus contracts between cuts | |
+| **M3** | Cuts (`keep_hierarchy`), generated wiring, and a proof that `composed_eq_flat` | **done** |
+| **M4** | Invariant certificates (PDR → Lean), plus contracts between cuts | next |
 | **M5** | Tier-0 equivalence: gate-level netlists with Liberty-derived cells, RTL ≡ netlist | |
 | **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | |
 | **M7** | Validation: an unrelated small design end to end; Metronome as a client (its RTL ≡ LibreLane netlist, its scenarios re-proved on the generated model) | |
+
+## Cuts (M3)
+
+A design lists cut modules in `[cuts] modules`. `asiclib gen` then writes three
+files: the flat model `M.lean` (the reference, as without cuts), the composed
+model `MCut.lean` and the proof `MCutEq.lean`.
+
+- **Two elaborations, one recipe.** The flat netlist ignores the cuts; the
+  composed one keeps them (`keep_hierarchy`, also on `$paramod` copies). The
+  recipe runs `memory -nomap` *before* `flatten`: otherwise a flat memory can
+  absorb an address register from another module, and the two netlists no
+  longer have the same registers.
+- **The composed model.** Each cut module is its own model in a sub-namespace
+  (`Gen.M.Cut.Acc`). The parent's `State` holds one sub-state per instance; its
+  step builds each instance's `Input`, calls `Acc.out` (or `Acc.obs` for a
+  Moore cut, which breaks any loop through the instance) and `Acc.next`. The
+  top reuses the flat model's `Input` and `Output` types.
+- **The proof.** `abs : Cut.State → State` places every composed register at
+  its flat field. Registers are matched by their netlist cell, which flattening
+  only prefixes with the instance path. Composed registers with no flat
+  counterpart are dead logic that `opt_clean` removed from the flat netlist
+  (an unconnected cut output), and `abs` drops them. One lemma per register
+  and per output states that `abs` commutes with the step:
+  - `model_reduce` (a small meta tactic in `ASIClib.Equiv`) rewrites the goal
+    to the register's cone by unfolding the model's definitions lazily;
+  - `cone_eq` closes it by `rfl` when the cones are identical, and otherwise by
+    `cells_simp` (a prebuilt simp set back to core `BitVec`) and `bv_decide`.
+    That covers optimisation across a boundary, such as a constant folded
+    through a port.
+
+  `BoundedRefines.ofFns` assembles these into `composed_eq_flat` and
+  `flat_eq_composed`, which have the trivial premise. The axioms are
+  `propext`, `Classical.choice` and `Quot.sound`. A check run on either model
+  is then a theorem about the other (`ASIClibTest/AccPairCut.lean`).
+- **Cost.** Each lemma touches only its cone, so the proof is linear in the
+  design: 225 registers prove in 18 s. `asiclib cuts design.toml` checks the
+  proof from a self-contained bundle. `asiclib difftest --cut` compares the
+  composed model with iverilog.
+- **Fail-closed limits.** A blackbox inside a cut is rejected (its free
+  outputs would have to come from the parent). So is a clock pin used as data,
+  or a cut on another clock or edge. A cut name that matches no instance is an
+  error.
 
 ## Speed budget (to measure in M1)
 

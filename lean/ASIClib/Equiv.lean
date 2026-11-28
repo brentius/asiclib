@@ -1,0 +1,144 @@
+import ASIClib.Cells
+import ASIClib.Refine
+import Std.Tactic.BVDecide
+import ASIClib.CellsBVAttr
+import Lean.Elab.Tactic.Basic
+import Lean.Meta.Transform
+import Lean.Meta.Tactic.Replace
+
+/-!
+# Equivalence proofs between generated models
+
+Two generated models of the same design (a composed model built from cuts and
+the flat netlist; later RTL and a gate-level netlist) are related by a state
+map. The emitter proves, per register and per output, that the map commutes
+with the step; each such goal is a pure bit-vector statement once the model
+definitions and `ASIClib.Cells` are unfolded, so `bv_decide` (a SAT solver
+whose LRAT certificate the kernel checks) closes it.
+
+`model_reduce [defs]` first rewrites the goal to its cone: it unfolds the
+given model definitions, `let`s and structure projections *lazily*, so a goal
+about one register touches only the nodes that register depends on (a plain
+`simp` would unfold the whole step for every register). Shared subterms stay
+shared. The kernel re-checks the rewrite as a definitional equality.
+
+`cells_simp` then unfolds every
+`Cells` function that `bv_decide` understands, and rewrites the fast
+primitives back to core `BitVec` operations. Cells it cannot reason about
+(division, `$pow`, `$lut`, memories, ...) stay folded: `bv_decide` treats them
+as atoms, which is enough when both sides apply them to the same arguments.
+-/
+
+namespace ASIClib.Cells
+
+theorem isZero_eq {n : Nat} (x : BitVec n) : isZero x = (x == 0#n) := by
+  simp only [isZero]
+  rw [Bool.eq_iff_iff]; simp [BitVec.toNat_eq]
+
+theorem toNat_beq_zero {n : Nat} (x : BitVec n) : (x.toNat == 0) = (x == 0#n) := isZero_eq x
+
+theorem toNat_bne_zero {n : Nat} (x : BitVec n) : (x.toNat != 0) = (x != 0#n) := by
+  rw [bne, toNat_beq_zero, bne]
+
+end ASIClib.Cells
+
+namespace ASIClib.Cells
+
+theorem shiftLeft_toNat {w v : Nat} (x : BitVec w) (y : BitVec v) : x <<< y.toNat = x <<< y :=
+  BitVec.shiftLeft_eq'.symm
+
+theorem ushiftRight_toNat {w v : Nat} (x : BitVec w) (y : BitVec v) : x >>> y.toNat = x >>> y :=
+  (BitVec.ushiftRight_eq' x y).symm
+
+end ASIClib.Cells
+
+attribute [cells_bv] ASIClib.Cells.arst
+  ASIClib.Cells.mux ASIClib.Cells.bwmux ASIClib.Cells.ext
+  ASIClib.Cells.ofBool ASIClib.Cells.isZero_eq ASIClib.Cells.toNat_beq_zero
+  ASIClib.Cells.toNat_bne_zero
+  ASIClib.Cells.not ASIClib.Cells.pos ASIClib.Cells.neg
+  ASIClib.Cells.and ASIClib.Cells.or ASIClib.Cells.xor ASIClib.Cells.xnor
+  ASIClib.Cells.add ASIClib.Cells.sub ASIClib.Cells.mul
+  ASIClib.Cells.lt ASIClib.Cells.le ASIClib.Cells.gt ASIClib.Cells.ge
+  ASIClib.Cells.eq ASIClib.Cells.ne
+  ASIClib.Cells.reduceAnd ASIClib.Cells.reduceOr ASIClib.Cells.reduceBool
+  ASIClib.Cells.logicNot ASIClib.Cells.logicAnd ASIClib.Cells.logicOr
+  ASIClib.Cells.shl ASIClib.Cells.sshl ASIClib.Cells.shr ASIClib.Cells.sshr
+  ASIClib.Cells.shift ASIClib.Cells.shiftx ASIClib.Cells.sshrF ASIClib.Cells.shrN
+  ASIClib.Cells.ofNatF_eq ASIClib.Cells.lit_eq ASIClib.Cells.zeroF_eq ASIClib.Cells.addF_eq
+  ASIClib.Cells.subF_eq ASIClib.Cells.mulF_eq ASIClib.Cells.negF_eq ASIClib.Cells.notF_eq
+  ASIClib.Cells.allOnesF_eq ASIClib.Cells.truncF_eq ASIClib.Cells.sliceF_eq
+  ASIClib.Cells.catF_eq ASIClib.Cells.shlF_eq ASIClib.Cells.signExtF_eq
+  ASIClib.Cells.sltF_eq ASIClib.Cells.sleF_eq
+  ASIClib.Cells.shiftLeft_toNat ASIClib.Cells.ushiftRight_toNat
+  Bool.false_eq_true
+
+/-- Unfold the bit-vector-friendly `Cells` and rewrite the fast primitives to core `BitVec`. -/
+macro "cells_simp" : tactic => `(tactic| simp only [cells_bv])
+
+/-- The closer for one register or output: identical cones by `rfl` (checked
+at reducible transparency, so a mismatch fails fast), otherwise `bv_decide`. -/
+macro "cone_eq" : tactic => `(tactic| first
+  | with_reducible rfl
+  | (cells_simp; all_goals bv_decide))
+
+namespace ASIClib.Equiv
+
+open Lean Meta Elab Tactic
+
+/-- Head-reduce `e` through the definitions in `unfold`, `let`, beta and
+projections of constructor applications; anything else is left as it is. -/
+partial def headModel (unfold : NameSet) (e : Expr) : MetaM Expr := do
+  match e with
+  | .mdata _ b => headModel unfold b
+  | .letE .. =>
+    -- a whole `let` telescope at once: linear, where one `instantiate1` per `let` is quadratic
+    let rec go (e : Expr) (vals : Array Expr) : Expr :=
+      match e with
+      | .letE _ _ v b _ => go b (vals.push (v.instantiateRev vals))
+      | _ => e.instantiateRev vals
+    headModel unfold (go e #[])
+  | .proj _ idx s =>
+    let s' ← headModel unfold s
+    match ← ctorField? s' idx with
+    | some f => headModel unfold f
+    | none => return if s' == s then e else e.updateProj! s'
+  | .app .. =>
+    let f := e.getAppFn
+    if f.isLambda then return ← headModel unfold e.headBeta
+    let .const n lvls := f | return e
+    if unfold.contains n then
+      let some info := (← getEnv).find? n | return e
+      let some v := info.value? | return e
+      return ← headModel unfold ((v.instantiateLevelParams info.levelParams lvls).beta e.getAppArgs)
+    if let some pinfo ← getProjectionFnInfo? n then
+      let args := e.getAppArgs
+      if args.size == pinfo.numParams + 1 then
+        let s' ← headModel unfold args[pinfo.numParams]!
+        if let some fld ← ctorField? s' pinfo.i then
+          return ← headModel unfold fld
+    return e
+  | _ => return e
+where
+  ctorField? (s : Expr) (idx : Nat) : MetaM (Option Expr) := do
+    let .const c _ := s.getAppFn | return none
+    let some (.ctorInfo ci) := (← getEnv).find? c | return none
+    if s.getAppNumArgs != ci.numParams + ci.numFields then return none
+    return some (s.getArg! (ci.numParams + idx))
+
+/-- Reduce every subterm of `e` with `headModel`, sharing results. -/
+def reduceModel (unfold : NameSet) (e : Expr) : MetaM Expr :=
+  transform e (post := fun x => do
+    let y ← headModel unfold x
+    return if y == x then .done x else .visit y)
+
+/-- `model_reduce [f, g, ...]`: rewrite the goal to its cone through `f, g, ...`. -/
+elab "model_reduce" " [" ids:ident,* "]" : tactic => do
+  let mut names : NameSet := {}
+  for id in ids.getElems do
+    names := names.insert (← realizeGlobalConstNoOverloadWithInfo id)
+  let g ← getMainGoal
+  let t ← reduceModel names (← instantiateMVars (← g.getType))
+  replaceMainGoal [← g.replaceTargetDefEq t]
+
+end ASIClib.Equiv

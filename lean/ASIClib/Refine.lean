@@ -63,11 +63,40 @@ theorem Simulation.bounded {C : Machine SC I O} {A : Machine SA I O}
     {ic : SC} {ia : SA} (h0 : R ic ia) : BoundedRefines C ic A ia prem2 :=
   fun stim N hp n hn => h.out _ _ _ (h.trace h0 stim N hp n hn)
 
+/-- A state map that commutes with the step and preserves the outputs is a
+simulation (under the trivial premise). -/
+theorem Simulation.ofMap {C : Machine SC I O} {A : Machine SA I O} (f : SC → SA)
+    (hstep : ∀ c i, f (C.step c i) = A.step (f c) i) (hout : ∀ c i, C.out c i = A.out (f c) i) :
+    Simulation C A noPrem (fun c a => f c = a) where
+  step c a i h _ := by subst h; exact hstep c i
+  out c a i h := by subst h; exact hout c i
+
+/-- **Exact refinement by a state map**, e.g. a composed model and its flat netlist. -/
+theorem BoundedRefines.ofMap {C : Machine SC I O} {A : Machine SA I O} (f : SC → SA)
+    (hstep : ∀ c i, f (C.step c i) = A.step (f c) i) (hout : ∀ c i, C.out c i = A.out (f c) i)
+    {ic : SC} {ia : SA} (h0 : f ic = ia) : BoundedRefines C ic A ia noPrem :=
+  (Simulation.ofMap f hstep hout).bounded h0
+
+/-- `ofMap` for machines given by their step and output functions. Generated
+proofs use this form: their lemmas are about `next`/`out` directly, and
+matching `Machine.step machine` against `next` could make the elaborator
+unfold a whole generated model. -/
+theorem BoundedRefines.ofFns {stepC : SC → I → SC} {outC : SC → I → O}
+    {stepA : SA → I → SA} {outA : SA → I → O} (f : SC → SA)
+    (hstep : ∀ c i, f (stepC c i) = stepA (f c) i) (hout : ∀ c i, outC c i = outA (f c) i)
+    {ic : SC} {ia : SA} (h0 : f ic = ia) : BoundedRefines ⟨stepC, outC⟩ ic ⟨stepA, outA⟩ ia noPrem :=
+  BoundedRefines.ofMap (C := ⟨stepC, outC⟩) (A := ⟨stepA, outA⟩) f hstep hout h0
+
 /-- With the trivial premise, a bounded refinement is trace equivalence. -/
 theorem BoundedRefines.equiv {C : Machine SC I O} {ic : SC} {A : Machine SA I O} {ia : SA}
     (h : BoundedRefines C ic A ia noPrem) (stim : Nat → I) (n : Nat) :
     C.outAt stim ic n = A.outAt stim ia n :=
   h stim n (fun _ _ => rfl) n (Nat.le_refl n)
+
+/-- With the trivial premise, refinement is symmetric. -/
+theorem BoundedRefines.symm {C : Machine SC I O} {ic : SC} {A : Machine SA I O} {ia : SA}
+    (h : BoundedRefines C ic A ia noPrem) : BoundedRefines A ia C ic noPrem :=
+  fun stim _ _ n _ => (h.equiv stim n).symm
 
 /-- Every machine refines itself. -/
 theorem BoundedRefines.refl (M : Machine SA I O) (s : SA) (prem2 : SA → I → SA → Bool) :

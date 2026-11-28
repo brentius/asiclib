@@ -5,11 +5,13 @@ so a generated model always names the exact netlist it came from:
 
 * `read_verilog -sv` with the design's include directories and defines;
 * `blackbox` for modules modelled only by a contract;
-* `hierarchy -check -top`; `proc` (processes to netlist cells);
-* `keep_hierarchy` on cut modules, then `flatten -noscopeinfo` (everything
-  else is inlined; no scope metadata cells);
+* `hierarchy -check -top`; `keep_hierarchy` on cut modules and their
+  parameterised copies; `proc` (processes to netlist cells);
+* `memory -nomap` (memories stay word-level `$mem_v2` cells, not flip-flops),
+  *before* flattening, so a memory never absorbs a register from another
+  module: the flat and the cut netlists then have the same registers (M3);
+* `flatten -noscopeinfo` (everything else is inlined; no scope metadata cells);
 * `opt_expr; opt_clean` (constant folding and dead-net removal only);
-* `memory -nomap` (memories stay word-level `$mem_v2` cells, not flip-flops);
 * `dffunmap` (enable and sync-reset flip-flop variants become plain `$dff` /
   `$adff` plus muxes, so the emitter only meets the basic kinds);
 * `opt_clean`, `write_json`.
@@ -45,10 +47,11 @@ def script(design: Design, out_json: Path) -> str:
     for module in design.blackboxes:
         lines.append(f"blackbox {module}")
     lines.append(f"hierarchy -check -top {design.top}")
-    lines.append("proc")
+    # a parameterised instance's module is a copy named `$paramod\<module>\<params>`
     for module in design.cuts:
-        lines.append(f"setattr -mod -set keep_hierarchy 1 {module}")
-    lines += ["flatten -noscopeinfo", "opt_expr", "opt_clean", "memory -nomap", "dffunmap", "opt_clean",
+        lines.append(f"setattr -mod -set keep_hierarchy 1 {module} $paramod\\{module}\\*")
+    lines.append("proc")
+    lines += ["memory -nomap", "flatten -noscopeinfo", "opt_expr", "opt_clean", "dffunmap", "opt_clean",
               f"write_json {_q(out_json)}"]
     return "\n".join(lines) + "\n"
 

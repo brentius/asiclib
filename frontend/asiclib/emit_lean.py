@@ -59,7 +59,7 @@ class _Render:
         # fields of a split structure live in a part: (space, name) -> part field
         self.part: dict[tuple[str, str], str] = {}
         for space, names in (("i", [x.name for x in model.inputs]),
-                             ("s", [v.name for v in model.states] + [m.name for m in model.memories])):
+                             ("s", state_names(model))):
             if len(names) > CHUNK:
                 for k, name in enumerate(names):
                     self.part[(space, name)] = f"part{k // CHUNK}"
@@ -128,6 +128,8 @@ class _Render:
         return None
 
     def node(self, n: Node) -> str:
+        if n.op in CUT_OPS:
+            return f"  let {n.name} : {self.ty(n)} := {self.cut(n)}"
         args = " ".join(self.arg(a) for a in n.args)
         if n.op == "bus":
             rhs = self.bus(n.args[0])
@@ -135,7 +137,27 @@ class _Render:
             rhs = (self.fast(n) if self.optimise else None) or f"Cells.{n.op} {args}"
         return f"  let {n.name} : {self.ty(n)} := {rhs}"
 
+    def cut(self, n: Node) -> str:
+        """The wiring of a cut instance: its input record, outputs and step."""
+        if n.op == "field":  # one output of an instance
+            src, name = n.args
+            inst = self.m.node(src.name).args[0]
+            return f"{self.ref(src)}.{field_path(inst.model.outputs, name, lambda o: o[0].name)}"
+        inst = n.args[0]
+        sub = inst.model.name
+        if n.op == "cutIn":
+            return mk_record(f"{sub}.Input", [self.arg(b) for b in n.args[1:]])
+        if n.op == "cutOut":
+            if len(n.args) == 2:
+                return f"{sub}.obs {self.ref(n.args[1])}"
+            return f"{sub}.out {self.ref(n.args[1])} {self.ref(n.args[2])}"
+        if n.op == "cutNext":
+            return f"{sub}.next {self.ref(n.args[1])} {self.ref(n.args[2])}"
+        raise AssertionError(n.op)
+
     def ty(self, n: Node) -> str:
+        if n.ty:
+            return n.ty
         return ("Array (BitVec {})".format(self.mem_width(n)) if n.width == 0
                 else f"BitVec {n.width}")
 
@@ -266,18 +288,6 @@ class _Render:
         return prelude, body, access
 
 
-def _uses_input(model: Model, nodes: list[Node], buses: list[Bus]) -> bool:
-    def bus_in(b):
-        return any(p.ref is not None and p.ref.space == "i" for p in b)
-    for n in nodes:
-        for a in n.args:
-            if isinstance(a, list) and bus_in(a):
-                return True
-            if isinstance(a, Ref) and a.space == "i":
-                return True
-    return any(bus_in(b) for b in buses)
-
-
 # Lean constructors take at most 256 fields, and deriving instances for
 # hundreds of fields is slow: larger structures are split into parts, and only
 # small ones derive `DecidableEq` and `Repr`.
@@ -292,75 +302,130 @@ DERIVE_ALL = 64
 CHUNK_LETS = 800
 
 
-def _struct(name: str, fields: list[tuple[str, str]], doc: str) -> list[str]:
+def _struct(name: str, fields: list[tuple[str, str]], doc: str,
+            derive: bool | None = None) -> list[str]:
+    """`derive`: whether to derive `DecidableEq` and `Repr` (default: when small)."""
     if len(fields) > CHUNK:
         parts = [fields[k:k + CHUNK] for k in range(0, len(fields), CHUNK)]
         lines: list[str] = []
         for k, chunk in enumerate(parts):
-            lines += _struct(f"{name}Part{k}", chunk, f"Part {k} of `{name}`.")
+            lines += _struct(f"{name}Part{k}", chunk, f"Part {k} of `{name}`.", derive)
         return lines + [f"/-- {doc} -/", f"structure {name} where"] + [
             f"  part{k} : {name}Part{k}" for k in range(len(parts))] + ["deriving Inhabited", ""]
     lines = [f"/-- {doc} -/", f"structure {name} where"]
     if not fields:
         lines.append("  dummy : Unit := ()")
     lines += [f"  {f} : {t}" for f, t in fields]
-    lines.append("deriving DecidableEq, Repr, Inhabited" if len(fields) <= DERIVE_ALL
-                 else "deriving Inhabited")
+    full = len(fields) <= DERIVE_ALL if derive is None else derive
+    lines.append("deriving DecidableEq, Repr, Inhabited" if full else "deriving Inhabited")
     return lines + [""]
 
 
-def _record(assigns: list[tuple[str, str]], ty: str) -> str:
+def _record(assigns: list[tuple[str, str]], ty: str, split: bool = True) -> str:
     """A `ty` instance, split into parts exactly as `_struct` splits. Each part
     is bound by its own `let`: Lean requires a multi-line instance's fields to
     start at or after its first field's column, which nesting makes fragile."""
     if not assigns:
         return "  {}"
-    if len(assigns) > CHUNK:
+    if split and len(assigns) > CHUNK:
         parts = [assigns[k:k + CHUNK] for k in range(0, len(assigns), CHUNK)]
         lines = []
         for k, part in enumerate(parts):
             lines.append(f"  let part{k} : {ty}Part{k} :=")
             lines.append(_record(part, f"{ty}Part{k}").replace("\n", "\n  ").replace("  {", "    {", 1))
-        lines.append(_record([(f"part{k}", f"part{k}") for k in range(len(parts))], ty))
+        lines.append(_record([(f"part{k}", f"part{k}") for k in range(len(parts))], ty, split=False))
         return "\n".join(lines)
     return "  { " + ",\n    ".join(f"{f} := {v}" for f, v in assigns) + " }"
 
 
-def emit(model: Model, namespace: str | None = None, manifest_name: str = "",
-         optimise: bool = True) -> str:
-    ns = namespace or f"Gen.{model.name}"
-    r = _Render(model, optimise)
-    out = [HEADER.format(version=__version__, top=model.top, digest=model.digest,
-                         manifest=manifest_name or "(not written)", namespace=ns)]
+CUT_OPS = {"cutIn", "cutOut", "cutNext", "field"}
 
-    out += _struct("Input", [(s.name, f"BitVec {s.width}") for s in model.inputs],
-                   "Inputs, sampled once per cycle" +
-                   (f" (the clock `{model.clock}` is the step itself)." if model.clock else "."))
+
+def state_names(model: Model) -> list[str]:
+    """The `State` fields, in order: registers, memories, cut instances."""
+    return ([v.name for v in model.states] + [m.name for m in model.memories]
+            + [x.name for x in model.instances])
+
+
+def field_path(items: list, name: str, key) -> str:
+    """The access path of field `name` in a structure of `items`, split as `_struct` splits."""
+    names = [key(x) for x in items]
+    k = names.index(name)
+    return f"part{k // CHUNK}.{name}" if len(names) > CHUNK else name
+
+
+def mk_record(ty: str, values: list[str]) -> str:
+    """A positional `ty.mk ...`, split into parts as `_struct` splits."""
+    def arg(v: str) -> str:
+        return v if v.startswith("(") or " " not in v else f"({v})"
+    if not values:
+        return f"({ty}.mk ())"
+    if len(values) > CHUNK:
+        parts = [values[k:k + CHUNK] for k in range(0, len(values), CHUNK)]
+        return f"{ty}.mk " + " ".join(mk_record(f"{ty}Part{k}", p) for k, p in enumerate(parts))
+    return f"({ty}.mk " + " ".join(arg(v) for v in values) + ")"
+
+
+def derives_eq(model: Model) -> bool:
+    """`State` derives `DecidableEq` and `Repr` (small, and every sub-state does)."""
+    return (len(state_names(model)) <= DERIVE_ALL
+            and all(derives_eq(x.model) for x in model.instances))
+
+
+def _io_alias(name: str, n_fields: int, target: str) -> list[str]:
+    lines = []
+    if n_fields > CHUNK:
+        lines += [f"abbrev {name}Part{k} := {target}.{name}Part{k}" for k in range((n_fields + CHUNK - 1) // CHUNK)]
+    return lines + [f"abbrev {name} := {target}.{name}", ""]
+
+
+def _emit_model(model: Model, optimise: bool, io_alias: str | None = None) -> tuple[list[str], list[str]]:
+    """The declarations of one model, inside its namespace. Returns the lines
+    and the names of the definitions a proof must unfold (relative to it)."""
+    r = _Render(model, optimise)
+    out: list[str] = []
+    defs: list[str] = []
+    if io_alias:
+        out += _io_alias("Input", len(model.inputs), io_alias)
+        out += _io_alias("Output", len(model.outputs), io_alias)
+    else:
+        out += _struct("Input", [(s.name, f"BitVec {s.width}") for s in model.inputs],
+                       "Inputs, sampled once per cycle" +
+                       (f" (the clock `{model.clock}` is the step itself)." if model.clock else "."))
     state_fields = [(v.name, f"BitVec {v.width}") for v in model.states] + \
-                   [(m.name, f"Array (BitVec {m.width})") for m in model.memories]
-    out += _struct("State", state_fields, "Registers and memories.")
-    out += _struct("Output", [(s.name, f"BitVec {s.width}") for s, _ in model.outputs], "Outputs.")
+                   [(m.name, f"Array (BitVec {m.width})") for m in model.memories] + \
+                   [(x.name, f"{x.model.name}.State") for x in model.instances]
+    out += _struct("State", state_fields, "Registers, memories and cut instances.",
+                   derive=derives_eq(model) if model.instances else None)
+    if not io_alias:
+        out += _struct("Output", [(s.name, f"BitVec {s.width}") for s, _ in model.outputs], "Outputs.")
+
+    def chunk_defs(prelude: list[str]) -> None:
+        defs.extend(l.split()[1] for l in prelude if l.startswith("def "))
 
     # next
-    roots = [v.next for v in model.states if v.next] + [m.next for m in model.memories if m.next]
-    cone = model.cone(roots)
-    sinks = {v.next for v in model.states if v.next} | {m.next for m in model.memories if m.next}
-    prelude, body, access = r.emit_cone(cone, sinks, "next",
+    nexts = [v.next for v in model.states if v.next] + [m.next for m in model.memories if m.next] + \
+            [x.next for x in model.instances if x.next]
+    cone = model.cone(nexts)
+    prelude, body, access = r.emit_cone(cone, set(nexts), "next",
                                         ["(s : State)", "(i : Input)"], ["s", "i"])
     out += prelude
+    chunk_defs(prelude)
     out.append("/-- One clock edge. -/")
     out.append("def next (s : State) (i : Input) : State :=")
+    defs.append("next")
     out += body
     assigns = [(v.name, access[v.next]) for v in model.states] + \
               [(m.name, access[m.next] if m.next else r.ref(Ref("s", m.name)))
-               for m in model.memories]
+               for m in model.memories] + \
+              [(x.name, access[x.next]) for x in model.instances]
     out.append(_record(assigns, "State") if assigns else "  s")
     out.append("")
 
     # out / obs
     buses = [b for _, b in model.outputs]
     ocone = model.cone(buses)
-    moore = not _uses_input(model, ocone, buses)
+    moore = model.moore()
     sinks = {p.ref.name for b in buses for p in b if p.ref and p.ref.space == "w"}
     binders = ["(s : State)"] if moore else ["(s : State)", "(i : Input)"]
     names = ["s"] if moore else ["s", "i"]
@@ -369,17 +434,19 @@ def emit(model: Model, namespace: str | None = None, manifest_name: str = "",
     r.imported = oaccess
     record = _record([(sig.name, r.bus(b)) for sig, b in model.outputs], "Output")
     r.imported = {}
+    out += oprelude
+    chunk_defs(oprelude)
     if moore:
-        out += oprelude
         out.append("/-- The outputs: a function of the state alone (a Moore machine). -/")
         out.append("def obs (s : State) : Output :=")
         out += obody + [record, ""]
         out.append("def out (s : State) (_ : Input) : Output := obs s")
+        defs += ["obs", "out"]
     else:
-        out += oprelude
         out.append("/-- The outputs, in the cycle the inputs are applied (a Mealy machine). -/")
         out.append("def out (s : State) (i : Input) : Output :=")
         out += obody + [record]
+        defs.append("out")
     out.append("")
 
     out.append("def machine : Machine State Input Output := ⟨next, out⟩")
@@ -396,13 +463,45 @@ def emit(model: Model, namespace: str | None = None, manifest_name: str = "",
         return "#[" + ", ".join(f"{v}#{mem.width}" for v in mem.init) + "]"
 
     inits = [(v.name, f"{v.init}#{v.width}") for v in model.states] + \
-            [(m.name, mem_init(m)) for m in model.memories]
+            [(m.name, mem_init(m)) for m in model.memories] + \
+            [(x.name, f"{x.model.name}.init") for x in model.instances]
     out.append("/-- Power-on state (`init` attributes, otherwise 0). -/")
     out.append("def init : State :=")
     out.append(_record(inits, "State"))
     out.append("")
+    return out, defs
+
+
+def emit_full(model: Model, namespace: str | None = None, manifest_name: str = "",
+              optimise: bool = True, io_alias: str | None = None,
+              imports: tuple[str, ...] = ()) -> tuple[str, list[str]]:
+    """The Lean module for `model` and the fully qualified names of its
+    definitions (every cut model is a sub-namespace, emitted first).
+    With `io_alias`, the top's `Input` and `Output` are that namespace's."""
+    ns = namespace or f"Gen.{model.name}"
+    header = HEADER.format(version=__version__, top=model.top, digest=model.digest,
+                           manifest=manifest_name or "(not written)", namespace=ns)
+    if imports:
+        header = header.replace("import ASIClib.Loop\n",
+                                "import ASIClib.Loop\n" + "".join(f"import {m}\n" for m in imports))
+    out = [header]
+    defs: list[str] = []
+    for sub in model.submodels():
+        lines, d = _emit_model(sub, optimise)
+        out += [f"/-! ## Cut `{sub.top}` -/", "", f"namespace {sub.name}", ""] + lines + [f"end {sub.name}", ""]
+        defs += [f"{ns}.{sub.name}.{x}" for x in d]
+    if model.instances:
+        out += [f"/-! ## Top `{model.top}` -/", ""]
+    lines, d = _emit_model(model, optimise, io_alias)
+    out += lines
+    defs += [f"{ns}.{x}" for x in d]
     out.append(f"end {ns}")
-    return "\n".join(out) + "\n"
+    return "\n".join(out) + "\n", defs
+
+
+def emit(model: Model, namespace: str | None = None, manifest_name: str = "",
+         optimise: bool = True, io_alias: str | None = None, imports: tuple[str, ...] = ()) -> str:
+    return emit_full(model, namespace, manifest_name, optimise, io_alias, imports)[0]
 
 
 def manifest(model: Model, namespace: str | None = None, root: str | None = None) -> dict:
