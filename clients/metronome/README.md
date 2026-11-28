@@ -17,6 +17,21 @@ ASIClib's `System`/`BoundedRefines`.
 | `asiclib difftest metronome.toml --cycles 400 --reset-cycles 4` | **AGREE** with iverilog on all outputs (24 x bits before reset) |
 | `metronome_v2_gl.toml`: both models build | RTL 2,084 latches + 229 flops; netlist 3,157 state bits (`dlhrq` latches from the Liberty `latch` group, `lgcp` declared as a clock gate, SRAM macros as blackboxes on both sides) |
 | state matching | 3,112 of 3,157 netlist flops match an RTL bit by name; **45 do not**: LibreLane moved registers through ROM lookups (`grp[k] = DG_MAP[c_dst[k]]` is a wire in the RTL and a flop in the netlist), so they are functions of RTL state, not RTL bits |
+| state matching with RTL expressions | all 3,157 matched: 3,127 RTL register bits and 30 RTL expressions (the ROM-retimed flops) |
+| `rtl_eq_netlist` | **FAILED** in Lean (63 min, stopped at 100 errors). Diagnosis below |
+
+**Why the proof failed.** Every one of the 110 captured failures is `bv_decide` reporting a *potentially
+spurious* counterexample, never a real one. Two causes:
+
+1. Tactic: the ROM lookups are `$shiftx` on a 320-bit constant, which `cells_simp` turned
+   into `setWidth (max 5 320)`, a width `bv_decide` cannot bit-blast. Separately, a `$pmux` on the RTL
+   side faced plain gates on the netlist side. Both are fixed: `Cells.shiftx_free`, and `cone_eq`
+   now falls back to unrolling `$pmux`.
+2. The statement: the step lemmas quantify over *all* RTL states, but synthesis made the netlist
+   equal to the RTL only on *reachable* states. It merged two identical reset synchronisers
+   (top `rst_m`/`rst_q` and `u_cfg.rst_m`/`rst_s`), and it re-encoded the host FSM `u_host.st` as
+   one-hot while keeping the RTL bit names (`FSM_RECODE` in the LibreLane log). The fix,
+   register-correspondence invariants and decoder state maps, is in progress.
 
 Random stimulus exercises the latch bank only lightly (writes go through the
 SPI host). A difftest driven by Metronome's cocotb host sequences, and
