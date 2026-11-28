@@ -1,0 +1,29 @@
+[design]
+name = "skid_buffer"
+top = "skid_buffer"
+sources = ["rtl/skid_buffer.v"]
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst_n"
+active_low = true
+
+# The downstream side is the design's obligation: once m_valid is up and
+# m_ready is low, m_valid stays up and m_data does not change.
+[interfaces.m]
+protocol = "valid_ready"
+role = "source"
+valid = "m_valid"
+ready = "m_ready"
+data = ["m_data"]
+
+# Upstream the design is the sink: the same rule on s_* is assumed of its
+# environment (here not needed for the m-side proof, but recorded).
+[interfaces.s]
+protocol = "valid_ready"
+role = "sink"
+valid = "s_valid"
+ready = "s_ready"
+data = ["s_data"]

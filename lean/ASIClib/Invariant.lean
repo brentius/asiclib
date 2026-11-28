@@ -80,5 +80,8 @@ theorem Machine.stateAt_map {SC SA I O : Type} {stepC : SC → I → SC} {outC :
 
 end ASIClib
 
-/-- Close an invariant obligation after `model_reduce`. -/
-macro "inv_decide" : tactic => `(tactic| ((try cells_simp); bv_decide))
+/-- Close an invariant obligation after `model_reduce`. An invariant relates
+values through the logic, so `$pmux` is unrolled too (one `if` per select bit;
+`Nat.fold` over a literal width), where an equivalence proof keeps it an atom. -/
+macro "inv_decide" : tactic =>
+  `(tactic| ((try cells_simp); (try simp only [ASIClib.Cells.pmux, Nat.fold_succ, Nat.fold_zero, cells_bv]); bv_decide))

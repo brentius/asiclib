@@ -52,9 +52,13 @@ def run_checker(model: Model, work: Path, timeout: float = 600, engines=ENGINES)
     src = work / "model.btor"
     src.write_text(btor.emit(model), encoding="utf-8")
     logs = []
-    for engine in engines:
+    # engines differ by orders of magnitude per design (mbic3 can stall where ic3bits
+    # takes a second): every engine gets a short budget first, then the full one
+    short = min(timeout, 10.0)
+    plan = [(e, short) for e in engines] + ([(e, timeout) for e in engines] if timeout > short else [])
+    for engine, budget in plan:
         try:
-            r = tools.run([pono, "-e", engine, "--show-invar", src], work, timeout=timeout)
+            r = tools.run([pono, "-e", engine, "--show-invar", src], work, timeout=budget)
         except Exception as exc:  # timeout
             logs.append(f"[{engine}] {exc}")
             continue
@@ -155,16 +159,20 @@ class _ToLean:
                 return f"({int(e[1][2:])}#{w})", w
             raise Unsupported(f"SMT-LIB term {e}")
         if head == "let":
+            # a chain of lets (pono nests one per shared subterm) is walked in a loop,
+            # not by recursion: it can be thousands deep
             env = dict(env)
             binds = []
-            for name, val in e[1]:
-                expr, sort = self.tr(val, env)
-                self.lets += 1
-                local = f"l_{self.lets}"
-                ty = "Bool" if sort == "bool" else f"BitVec {sort}"
-                binds.append(f"let {local} : {ty} := {expr}; ")
-                env[name] = (local, sort)
-            body, sort = self.tr(e[2], env)
+            while isinstance(e, list) and e and e[0] == "let":
+                for name, val in e[1]:
+                    expr, sort = self.tr(val, env)
+                    self.lets += 1
+                    local = f"l_{self.lets}"
+                    ty = "Bool" if sort == "bool" else f"BitVec {sort}"
+                    binds.append(f"let {local} : {ty} := {expr}\n  ")
+                    env[name] = (local, sort)
+                e = e[2]
+            body, sort = self.tr(e, env)
             return "(" + "".join(binds) + body + ")", sort
         args = [self.tr(a, env) for a in e[1:]]
         xs = [a for a, _ in args]
@@ -218,8 +226,34 @@ class _ToLean:
         raise Unsupported(f"SMT-LIB operator {head}")
 
 
+def _deep(fn, *args):
+    """`fn(*args)` on a thread with a large stack: invariants nest thousands deep."""
+    import sys
+    import threading
+    out: dict = {}
+
+    def body():
+        try:
+            out["v"] = fn(*args)
+        except BaseException as exc:  # re-raised on the caller's thread
+            out["e"] = exc
+    old_limit, old_size = sys.getrecursionlimit(), threading.stack_size()
+    sys.setrecursionlimit(max(old_limit, 200000))
+    threading.stack_size(64 * 1024 * 1024)
+    try:
+        t = threading.Thread(target=body)
+        t.start()
+        t.join()
+    finally:
+        threading.stack_size(old_size)
+        sys.setrecursionlimit(old_limit)
+    if "e" in out:
+        raise out["e"]
+    return out["v"]
+
+
 def to_lean(model: Model, term: str) -> str:
-    expr, sort = _ToLean(model).tr(parse_sexpr(term), {})
+    expr, sort = _deep(lambda: _ToLean(model).tr(parse_sexpr(term), {}))
     return expr if sort == "bool" else f"({expr} == (1#1))" if sort == 1 else f"({expr} != 0#{sort})"
 
 
@@ -297,6 +331,7 @@ def prove(model: Model, workdir=None, timeout: float = 600) -> ProveResult:
                                counterexample(model, work, timeout=timeout))
         if res.status != "proved":
             return ProveResult("unknown", "", None, None, time.monotonic() - t0, res.log)
+        (work / "invariant.smt2").write_text(res.invariant + "\n", encoding="utf-8")
         ns = f"InvCheck.{model.name}"
         mtext, defs = emit_lean.emit_full(model, ns)
         cert = emit_cert(model, ns, to_lean(model, res.invariant), defs, res.engine)

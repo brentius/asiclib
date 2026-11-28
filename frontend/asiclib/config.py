@@ -29,6 +29,20 @@ ICGx1_ASAP7_75t_R = { clock = "CLK", enable = ["ENA", "SE"], gated = "GCLK" }
 sources = ["gl/top.v"]
 liberty = ["lib/cells.lib"]     # cell meaning: `function` and `ff` groups
 top = "counter"                 # optional; default [design] top
+
+[interfaces.out]                # standard handshakes on the ports (asiclib.protocols)
+protocol = "valid_ready"        # or "req_ack"
+role = "source"                 # the design drives valid/data ("sink": it drives ready)
+valid = "o_valid"
+ready = "o_ready"
+data = ["o_data"]
+
+[check]                         # what `asiclib check` runs (all optional)
+cycles = 500                    # random difftest length
+reset_cycles = 2
+timeout = 600                   # seconds per model-checker engine
+skip = []                       # steps to leave out: difftest, prove, interfaces, cuts, netlist
+equiv = []                      # other design.toml files (revisions, views) to prove equal
 ```
 """
 
@@ -38,6 +52,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import tomllib
 
+from asiclib import protocols
 from asiclib.errors import ASIClibError
 
 
@@ -59,6 +74,9 @@ class Design:
     netlist_top: str | None = None
     synthesis: bool = True
     clock_gates: dict[str, dict] = field(default_factory=dict)
+    interfaces: list = field(default_factory=list)          # asiclib.protocols.Interface
+    check: dict = field(default_factory=dict)               # [check] options
+    wrapped: str | None = None    # the top is a generated monitor around this instance of the design
 
 
 def _expand(root: Path, patterns: list[str]) -> list[Path]:
@@ -86,7 +104,7 @@ def load(path: str | Path) -> Design:
     design = data.get("design")
     if not isinstance(design, dict) or "top" not in design or "sources" not in design:
         raise ASIClibError(f"{path}: [design] needs `top` and `sources`")
-    known = {"design", "clock", "reset", "cuts", "blackboxes", "netlist", "clock_gates"}
+    known = {"design", "clock", "reset", "cuts", "blackboxes", "netlist", "clock_gates", "interfaces", "check"}
     unknown = set(data) - known
     if unknown:
         raise ASIClibError(f"{path}: unknown sections {sorted(unknown)}")
@@ -107,7 +125,28 @@ def load(path: str | Path) -> Design:
         netlist_top=data.get("netlist", {}).get("top"),
         synthesis=bool(design.get("synthesis", True)),
         clock_gates=_clock_gates(path, data.get("clock_gates", {})),
+        interfaces=protocols.parse(path, data.get("interfaces", {})),
+        check=_check(path, root, data.get("check", {})),
     )
+
+
+CHECK_KEYS = {"cycles": int, "reset_cycles": int, "timeout": (int, float), "skip": list, "equiv": list,
+              "seed": int}
+STEPS = ("difftest", "prove", "interfaces", "cuts", "netlist", "equiv")
+
+
+def _check(path: Path, root: Path, raw: dict) -> dict:
+    for k, v in raw.items():
+        if k not in CHECK_KEYS:
+            raise ASIClibError(f"{path}: [check] unknown key {k!r}")
+        if not isinstance(v, CHECK_KEYS[k]):
+            raise ASIClibError(f"{path}: [check] {k} has the wrong type")
+    bad = set(raw.get("skip", [])) - set(STEPS)
+    if bad:
+        raise ASIClibError(f"{path}: [check] skip: unknown steps {sorted(bad)} (steps: {', '.join(STEPS)})")
+    out = dict(raw)
+    out["equiv"] = [root / e for e in raw.get("equiv", [])]
+    return out
 
 
 def _clock_gates(path: Path, raw: dict) -> dict[str, dict]:

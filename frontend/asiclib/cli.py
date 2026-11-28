@@ -1,6 +1,7 @@
 """`asiclib` command line.
 
     asiclib doctor                         tool versions
+    asiclib check design.toml              every step that applies, one report (start here)
     asiclib elaborate design.toml -o net.json
     asiclib inventory design.toml [--json]
     asiclib inventory --top T a.v b.v      (no design.toml)
@@ -229,6 +230,21 @@ def cmd_prove(args) -> int:
     return 0 if result.ok else 1
 
 
+def cmd_check(args) -> int:
+    from asiclib import check
+    work = Path(args.workdir or Path(args.design).resolve().parent / ".asiclib")
+    report = check.run(args.design, work, args.only, echo=print if not args.json else None)
+    out = Path(args.report) if args.report else work / "report"
+    j, m = check.write(report, out)
+    if args.json:
+        print(json.dumps(report.to_json(), indent=2))
+    else:
+        print()
+        print(report.render())
+        print(f"report: {m} ({j.name})")
+    return 0 if report.ok else 1
+
+
 def cmd_difftest(args) -> int:
     from asiclib import difftest, ir
     design = _design(args)
@@ -322,6 +338,15 @@ def main(argv: list[str] | None = None) -> int:
                         "(with -o M.lean: write MCut<Sub>Inv.lean and MCutContracts.lean)")
     p.add_argument("--workdir", help="keep the BTOR2, the checker's log and the Lean bundle here")
     p.set_defaults(func=cmd_prove)
+
+    p = sub.add_parser("check", help="run every step that applies to a design and write a report")
+    p.add_argument("design", help="design.toml")
+    p.add_argument("--only", action="append", choices=["difftest", "prove", "interfaces", "cuts", "netlist", "equiv"],
+                   help="run only this step (repeatable; inventory and model always run)")
+    p.add_argument("--report", help="directory for report.md and report.json (default <workdir>/report)")
+    p.add_argument("--json", action="store_true", help="print the report as JSON")
+    p.add_argument("--workdir", help="keep the tools' files here (default .asiclib next to the design.toml)")
+    p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("difftest", help="compare the generated model with iverilog on random stimulus")
     _add_design_args(p)

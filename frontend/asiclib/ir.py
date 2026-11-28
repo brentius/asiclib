@@ -618,6 +618,11 @@ class _Builder:
         name = self.names.fresh(f"chk{len(self.checks)}")
         internal = (c.name.startswith("$flatten\\") or " " in str(c.attributes.get("hdlname", ""))
                     or "|" in str(c.attributes.get("src", "")))
+        wrapped = getattr(self.design, "wrapped", None) if self.design is not None else None
+        prefix = "$flatten" + chr(92) + str(wrapped) + "."
+        if wrapped and c.name.startswith(prefix):
+            # the design under a generated monitor: its own checks are top-level checks
+            internal = c.name[len(prefix):].startswith(chr(92))
         chk = Check(name, flavor, [], [], _where(c), internal)
         self.checks.append(chk)
 
