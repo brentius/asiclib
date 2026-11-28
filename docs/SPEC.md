@@ -14,7 +14,8 @@ asiclib check rtl/design.toml     # 3. run every step that applies; report.md + 
 
 `check` is the entry point. The individual commands (`inventory`, `gen`,
 `difftest`, `prove`, `cuts`, `netlist`, `equiv`) run one step each, with more
-options, and are what `check` calls.
+options, and are what `check` calls. The `reset` step runs only inside `check`
+(`--only reset` selects it).
 
 In CI, run `asiclib check design.toml --report out/`. The exit status is 0 only
 when every step is PASS or SKIP; publish `out/report.md`.
@@ -26,11 +27,12 @@ when every step is PASS or SKIP; publish `out/report.md`.
 | 1 | `inventory` | always | every cell kind in the elaborated design is modelled | – |
 | 2 | `model` | inventory passed | the Lean model `Gen.<Name>` builds (`State`, `Input`, `Output`, `init`, `next`, `out`) | – |
 | 3 | `difftest` | always | the model and iverilog agree on every output bit, every cycle, on random stimulus (an RTL `x` bit is a wildcard) | sanity |
-| 4 | `prove` | the design has embedded `assert`s | every assertion holds on every cycle from `init`, under every stimulus that meets the top module's `assume`s. Theorem `always`, kernel-checked | 1 |
-| 5 | `interfaces` | `[interfaces]` is declared | every protocol rule the design owns holds on every cycle after reset, assuming the rules its environment owns. Theorem `always` on the monitored design | 1 |
-| 6 | `cuts` | `[cuts]` is declared | the composed model (cut modules as separate Lean models) equals the flat model. Theorem `composed_eq_flat` | 0 |
-| 7 | `netlist` | `[netlist]` is declared | the RTL and the gate-level netlist produce the same outputs under every stimulus, from power-on. Theorem `rtl_eq_netlist` | 0 |
-| 8 | `equiv` | `[check] equiv` lists designs | each listed revision or view has the same outputs as this one, under every stimulus. Theorem `a_eq_b` | 0 |
+| 4 | `reset` | `[reset]` is declared | with the reset held active in every cycle, every register bit whose next value does not depend on an input or on a non-reset register reaches its constant within `[check] reset_cycles` cycles. One theorem per constant register field, kernel-checked. Registers still free after reset (ordinary datapath) are reported, not failed | 0 |
+| 5 | `prove` | the design has embedded `assert`s | every assertion holds on every cycle from `init`, under every stimulus that meets the top module's `assume`s. Theorem `always`, kernel-checked | 1 |
+| 6 | `interfaces` | `[interfaces]` is declared | every protocol rule the design owns holds on every cycle after reset, assuming the rules its environment owns. Theorem `always` on the monitored design | 1 |
+| 7 | `cuts` | `[cuts]` is declared | the composed model (cut modules as separate Lean models) equals the flat model. Theorem `composed_eq_flat` | 0 |
+| 8 | `netlist` | `[netlist]` is declared | the RTL and the gate-level netlist produce the same outputs under every stimulus, from power-on. Theorem `rtl_eq_netlist` | 0 |
+| 9 | `equiv` | `[check] equiv` lists designs | each listed revision or view has the same outputs as this one, under every stimulus. Theorem `a_eq_b` | 0 |
 
 Statuses:
 
@@ -89,10 +91,11 @@ data = ["m_data", "m_last"]
 
 [check]                         # options for `asiclib check`
 cycles = 500                    # random difftest length
-reset_cycles = 2                # cycles the reset is held at the start of the difftest
+reset_cycles = 2                # cycles the reset is held at the start of the difftest,
+                                # and the bound for the `reset` step
 seed = 1
 timeout = 600                   # seconds per model-checker engine
-skip = []                       # any of: difftest, prove, interfaces, cuts, netlist, equiv
+skip = []                       # any of: difftest, reset, prove, interfaces, cuts, netlist, equiv
 equiv = ["../rev_a/design.toml"]   # revisions or views to prove equal to this one
 ```
 
@@ -138,6 +141,9 @@ checked.
   selects at once) is fixed to what Yosys's own techmap computes.
 - **Asynchronous reset** is sampled with the inputs. While it is asserted, a
   register reads as its reset value.
+- **The reset step** fixes the declared reset input to its active value in
+  each of `[check] reset_cycles` cycles and proves, from any initial state,
+  which register bits end at a constant; other inputs and registers stay free.
 
 ## 5. The trusted base
 

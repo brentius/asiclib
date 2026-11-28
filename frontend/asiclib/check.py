@@ -7,12 +7,15 @@ The workflow for a design.toml:
 2. **model**: the Lean model is built (the same as `asiclib gen`).
 3. **difftest**: the model against iverilog on random stimulus (catches a
    wrong model before anything is proved about it).
-4. **prove**: the design's embedded `assert`s (IC3 invariant, re-proved in Lean),
+4. **reset**: with the `[reset]` held active, every register bit whose next
+   value is a constant reaches it within `[check] reset_cycles` cycles; each
+   such constant is re-proved in Lean.
+5. **prove**: the design's embedded `assert`s (IC3 invariant, re-proved in Lean),
    when it has any.
-5. **interfaces**: the declared `[interfaces]` protocols, through the same flow.
-6. **cuts**: `composed_eq_flat`, when the design declares `[cuts]`.
-7. **netlist**: RTL ≡ gate-level netlist, when it declares `[netlist]`.
-8. **equiv**: revision ≡ revision, for each `[check] equiv` design.
+6. **interfaces**: the declared `[interfaces]` protocols, through the same flow.
+7. **cuts**: `composed_eq_flat`, when the design declares `[cuts]`.
+8. **netlist**: RTL ≡ gate-level netlist, when it declares `[netlist]`.
+9. **equiv**: revision ≡ revision, for each `[check] equiv` design.
 
 Each step is PASS (a theorem the Lean kernel checked, or agreement with the
 simulator), FAIL (a counterexample, a disagreement or a failed proof), SKIP (it
@@ -152,6 +155,14 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
                               work / "difftest", opts.get("reset_cycles", 2))
         return Step("difftest", PASS if r.ok else FAIL, r.render().splitlines()[0], log=r.render())
 
+    def do_reset() -> Step:
+        if not design.reset:
+            return Step("reset", SKIP, "no [reset] declared")
+        from asiclib import reset_check
+        r = reset_check.prove(state["model"], design, work / "reset", opts.get("reset_cycles", 2))
+        return Step("reset", PASS if r.ok else FAIL, r.summary(), r.seconds,
+                    "" if r.ok else r.render())
+
     def proof_step(name: str, model) -> Step:
         from asiclib import invariant
         r = invariant.prove(model, work / name, opts.get("timeout", 600))
@@ -214,8 +225,9 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
         return report
     if step("model", do_model).status != PASS:
         return report
-    for name, fn in (("difftest", do_difftest), ("prove", do_prove), ("interfaces", do_interfaces),
-                     ("cuts", do_cuts), ("netlist", do_netlist), ("equiv", do_equiv)):
+    for name, fn in (("difftest", do_difftest), ("reset", do_reset), ("prove", do_prove),
+                     ("interfaces", do_interfaces), ("cuts", do_cuts), ("netlist", do_netlist),
+                     ("equiv", do_equiv)):
         step(name, fn)
     return report
 

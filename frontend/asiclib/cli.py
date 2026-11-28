@@ -343,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("check", help="run every step that applies to a design and write a report")
     p.add_argument("design", help="design.toml")
-    p.add_argument("--only", action="append", choices=["difftest", "prove", "interfaces", "cuts", "netlist", "equiv"],
+    p.add_argument("--only", action="append", choices=["difftest", "reset", "prove", "interfaces", "cuts", "netlist", "equiv"],
                    help="run only this step (repeatable; inventory and model always run)")
     p.add_argument("--report", help="directory for report.md and report.json (default <workdir>/report)")
     p.add_argument("--json", action="store_true", help="print the report as JSON")

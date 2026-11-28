@@ -39,9 +39,10 @@ data = ["o_data"]
 
 [check]                         # what `asiclib check` runs (all optional)
 cycles = 500                    # random difftest length
-reset_cycles = 2
+reset_cycles = 2                # cycles the reset is held at the start of the difftest,
+                                # and the bound for the `reset` step
 timeout = 600                   # seconds per model-checker engine
-skip = []                       # steps to leave out: difftest, prove, interfaces, cuts, netlist
+skip = []                       # steps to leave out: difftest, reset, prove, interfaces, cuts, netlist
 equiv = []                      # other design.toml files (revisions, views) to prove equal
 ```
 """
@@ -132,7 +133,7 @@ def load(path: str | Path) -> Design:
 
 CHECK_KEYS = {"cycles": int, "reset_cycles": int, "timeout": (int, float), "skip": list, "equiv": list,
               "seed": int}
-STEPS = ("difftest", "prove", "interfaces", "cuts", "netlist", "equiv")
+STEPS = ("difftest", "reset", "prove", "interfaces", "cuts", "netlist", "equiv")
 
 
 def _check(path: Path, root: Path, raw: dict) -> dict:
