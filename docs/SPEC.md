@@ -1,0 +1,175 @@
+# ASIClib specification: the workflow, `design.toml`, and what each result means
+
+This is the user-facing contract. [PLAN.md](PLAN.md) is the design rationale and
+milestone log; this file says what you write, what you run, and what a PASS
+claims.
+
+## 1. The workflow
+
+```text
+asiclib init rtl/                 # 1. scaffold design.toml from the RTL (top, clock, reset inferred)
+$EDITOR rtl/design.toml           # 2. add what you already have: netlist, interfaces, other revisions
+asiclib check rtl/design.toml     # 3. run every step that applies; report.md + report.json
+```
+
+`check` is the entry point. The individual commands (`inventory`, `gen`,
+`difftest`, `prove`, `cuts`, `netlist`, `equiv`) run one step each, with more
+options, and are what `check` calls.
+
+In CI, run `asiclib check design.toml --report out/`. The exit status is 0 only
+when every step is PASS or SKIP; publish `out/report.md`.
+
+### The steps
+
+| # | Step | Runs when | PASS means | Tier |
+|---|---|---|---|---|
+| 1 | `inventory` | always | every cell kind in the elaborated design is modelled | – |
+| 2 | `model` | inventory passed | the Lean model `Gen.<Name>` builds (`State`, `Input`, `Output`, `init`, `next`, `out`) | – |
+| 3 | `difftest` | always | the model and iverilog agree on every output bit, every cycle, on random stimulus (an RTL `x` bit is a wildcard) | sanity |
+| 4 | `prove` | the design has embedded `assert`s | every assertion holds on every cycle from `init`, under every stimulus that meets the top module's `assume`s. Theorem `always`, kernel-checked | 1 |
+| 5 | `interfaces` | `[interfaces]` is declared | every protocol rule the design owns holds on every cycle after reset, assuming the rules its environment owns. Theorem `always` on the monitored design | 1 |
+| 6 | `cuts` | `[cuts]` is declared | the composed model (cut modules as separate Lean models) equals the flat model. Theorem `composed_eq_flat` | 0 |
+| 7 | `netlist` | `[netlist]` is declared | the RTL and the gate-level netlist produce the same outputs under every stimulus, from power-on. Theorem `rtl_eq_netlist` | 0 |
+| 8 | `equiv` | `[check] equiv` lists designs | each listed revision or view has the same outputs as this one, under every stimulus. Theorem `a_eq_b` | 0 |
+
+Statuses:
+
+- **PASS**: a theorem checked by the Lean kernel, or (for difftest) agreement
+  with the simulator.
+- **FAIL**: a counterexample (the model checker's witness is in the report), a
+  disagreement (the first differing cycle and signal), or a proof that did not
+  check.
+- **SKIP**: the step does not apply, or `[check] skip` lists it.
+- **ERROR**: the step could not run (a tool is missing, an unsupported
+  construct, or a timeout without an answer). Never counted as a pass.
+
+`inventory` and `model` gate the rest: if either fails, nothing else runs.
+
+## 2. `design.toml`
+
+Paths are relative to the file. Every section except `[design]` is optional.
+Unknown sections and keys are errors, so a typo cannot silently drop a check.
+
+```toml
+[design]
+name = "counter"                # Lean model name (default: top)
+top = "counter"
+sources = ["rtl/*.v"]           # globs
+include_dirs = ["rtl"]
+defines = { WIDTH = "8" }
+synthesis = true                # define SYNTHESIS (default); false = the simulation view
+
+[clock]
+port = "clk"                    # inferred when there is exactly one
+
+[reset]
+port = "rst_n"
+active_low = true
+
+[cuts]
+modules = ["fifo"]              # kept as separate Lean models (local proofs)
+
+[blackboxes]
+modules = ["sram_512x32"]       # modelled only by their ports
+
+[clock_gates]                   # integrated clock gates: gated flops become enable flops
+ICGx1_ASAP7_75t_R = { clock = "CLK", enable = ["ENA", "SE"], gated = "GCLK" }
+
+[netlist]                       # gate-level netlist of the same design
+sources = ["gl/counter.v"]
+liberty = ["lib/cells.lib"]     # cell meaning from `function`, `ff` and `latch` groups
+top = "counter"                 # default [design] top
+
+[interfaces.m_axis]             # one table per interface; see section 3
+protocol = "valid_ready"
+role = "source"
+valid = "m_valid"
+ready = "m_ready"
+data = ["m_data", "m_last"]
+
+[check]                         # options for `asiclib check`
+cycles = 500                    # random difftest length
+reset_cycles = 2                # cycles the reset is held at the start of the difftest
+seed = 1
+timeout = 600                   # seconds per model-checker engine
+skip = []                       # any of: difftest, prove, interfaces, cuts, netlist, equiv
+equiv = ["../rev_a/design.toml"]   # revisions or views to prove equal to this one
+```
+
+## 3. Interface protocols
+
+An interface names ports of the top module and a `role`, which says who drives
+the handshake. Each protocol rule is owned by the side that drives its signal:
+
+- rules about signals the design drives become **assertions** (obligations);
+- rules about signals the environment drives become **assumptions** (premises).
+
+All rules compare a cycle with the one before it. They apply only after the
+reset has been asserted once, and only while it is released. `asiclib`
+checks that each named port exists and points in the direction the role
+implies, so a swapped role is an error, not a vacuous proof.
+
+| Protocol | Signals | Rules |
+|---|---|---|
+| `valid_ready` | `valid`, `ready` (1 bit), `data` (list) | after a stall (`valid && !ready`), `valid` stays high and `data` is unchanged. Owned by the valid side: `role = "source"` means the design drives `valid`/`data`; `"sink"` means it drives `ready` |
+| `req_ack` | `req`, `ack` (1 bit) | four-phase, `(req, ack)`: 00 → 10 → 11 → 01 → 00. `req` holds from 10 and stays low from 01 (owned by the req side); `ack` stays low from 00 and holds from 11 (owned by the ack side). `role = "source"` means the design drives `req` |
+
+Mechanism: `check` generates a monitor module, `asiclib_if_<top>`. It has the
+design's ports, the design as instance `asiclib_dut`, history registers, and
+the rules as `assert`/`assume`. That module goes through the same flow as
+embedded assertions. The design's own top-level `assume`s stay premises; the
+assertions of its submodules stay obligations.
+
+Liveness ("ready eventually rises") is not a safety property and is not
+checked.
+
+## 4. The model and its semantics
+
+- **One clock domain**, one model step per active edge. Gated clocks (declared
+  clock gates, or latches enabled by them) are modelled on the root clock with
+  an enable.
+- **Initial state**: `init` gives each register its Verilog initial value, or
+  zero when it has none. Proofs from `init` therefore speak about this power-on
+  state. Properties meant to hold "after reset" must say so; interface rules
+  do.
+- **x**: undriven nets and `x` constants are *x-choices*, free inputs of the
+  model. A theorem quantified over all inputs is quantified over them too.
+  An x-choice that comes from an undefined case (for example several `$pmux`
+  selects at once) is fixed to what Yosys's own techmap computes.
+- **Asynchronous reset** is sampled with the inputs. While it is asserted, a
+  register reads as its reset value.
+
+## 5. The trusted base
+
+A PASS is only as good as:
+
+1. **The Yosys front end** (`read_verilog -sv`), because both the model and any
+   Yosys-synthesised chip come from it. ASIClib rejects the front-end failure
+   modes it knows about: memories never written (dropped array writes), and
+   latches not driven from a declared clock gate. The difftest against iverilog
+   checks the rest on the stimulus it runs.
+2. **`ASIClib.Cells`**, the meaning of each Yosys cell, differentially tested
+   against iverilog.
+3. **The emitter**, covered by the difftest.
+4. **The Lean kernel**, plus the Lean compiler where `native_decide` is used
+   (compiled scenario checks only; no `check` step uses it).
+
+The model checker (pono), the SAT solver behind `bv_decide`, the flop
+matching and the value traces are *untrusted*. They propose, and Lean checks.
+A wrong proposal makes a step FAIL; it cannot make one PASS.
+
+## 6. The report
+
+`report.json`:
+
+```json
+{
+  "asiclib": "0.1.0", "design": "...", "top": "...", "source_sha256": "...",
+  "started": "2026-11-28T16:00:00", "ok": true,
+  "tools": {"yosys": "...", "iverilog": "...", "lake": "...", "pono": "..."},
+  "steps": [{"name": "prove", "status": "PASS", "summary": "...", "seconds": 10.6, "log": "..."}]
+}
+```
+
+`report.md` holds the same content as a table, with the log of each FAIL or
+ERROR step. `source_sha256` names exactly the sources that were checked.

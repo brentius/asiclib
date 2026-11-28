@@ -46,7 +46,7 @@ RTL ──Yosys (fixed recipe, hashed)──▶ netlist JSON ──emitter──
 | **M3** | Cuts (`keep_hierarchy`), generated wiring, and a proof that `composed_eq_flat` | **done** |
 | **M4** | Invariant certificates (PDR → Lean), plus contracts between cuts | **done** |
 | **M5** | Tier-0 equivalence: gate-level netlists with Liberty-derived cells, RTL ≡ netlist | **done** |
-| **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | in progress: clock gates, latches on gated clocks |
+| **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | in progress: clock gates, latches on gated clocks, interface protocols (`valid_ready`, `req_ack`); open: multiple clocks, other latches |
 | **M7** | Validation: an unrelated small design end to end; Metronome as a client (its RTL ≡ LibreLane netlist, its scenarios re-proved on the generated model) | in progress: ns_mu v3 core: synthesis ≡ simulation proved; real-data difftest found a silent Yosys front-end bug in its RTL, and with a one-line workaround the model matches the bit-exact reference ([clients/ns_mu](../clients/ns_mu/README.md)); Metronome v4.0 modelled (latches) and difftested; RTL ≡ netlist open for both ([clients/metronome](../clients/metronome/README.md)) |
 
 ## Cuts (M3)
@@ -219,6 +219,26 @@ its gate is low. This is Metronome's configuration bank (`examples/latch_bank`,
 difftested against iverilog running the behavioural latch and gate), and it
 makes all of Metronome v4.0 modelable: 2,112 latches on 284 gates, 3,513 state
 bits, difftest AGREE.
+
+## Interface protocols and `asiclib check` (M6, part 3)
+
+`[interfaces]` tables name ports and a role; `asiclib.protocols` writes a
+monitor module around the design (instance `asiclib_dut`) with history
+registers and each rule as an `assert` (owned by the design) or an `assume`
+(owned by its environment). The monitored design goes through the M4 flow
+unchanged, so protocol theorems are the same `always` theorems as embedded
+assertions. Checks one level inside `asiclib_dut` keep their top-level
+meaning (`Design.wrapped`), so the design's own input `assume`s stay premises.
+
+Two engine findings from the first example (`examples/skid_buffer`): pono's
+`mbic3` stalls on data-path equalities that `ic3bits` closes in under a second,
+so each engine now gets a short budget before the full one; and the
+invariants nest thousands of `let`s, so they are translated iteratively on a
+deep stack. `inv_decide` unrolls `$pmux`, because an invariant relates values
+through the logic, while equivalence proofs keep it an atom.
+
+`asiclib check` runs every applicable step and writes `report.md` and
+`report.json`; [SPEC.md](SPEC.md) is the user-facing contract.
 
 ## The Yosys front end is in the trusted base (found in M7)
 

@@ -87,10 +87,15 @@ an existing `design.toml` unless given `--force`.
 
 ## Quick start
 
+The workflow, the `design.toml` format and what each PASS claims are in
+[docs/SPEC.md](docs/SPEC.md).
+
 Needs Python ≥ 3.11, Yosys (the OSS CAD Suite; `prove` also uses its `pono`) and Lean via elan.
 
 ```text
 asiclib init rtl_project                         # scaffold a design.toml from the RTL
+asiclib check rtl_project/design.toml            # every step that applies; report.md + report.json
+asiclib check examples/skid_buffer/design.toml   # valid/ready interfaces, proved
 asiclib doctor                                   # or: python -m asiclib doctor
 asiclib inventory examples/uart_tx/design.toml
 asiclib inventory --top my_top -I rtl rtl/*.v    # without a design.toml
