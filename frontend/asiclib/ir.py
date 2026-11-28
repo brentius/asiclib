@@ -28,7 +28,7 @@ import re
 
 from asiclib.config import Design
 from asiclib.errors import ASIClibError, Unsupported
-from asiclib.netlist import Bit, Cell, Module, Netlist, param_int
+from asiclib.netlist import Bit, Cell, Module, Netlist, coarsen, param_int
 
 # ---------------------------------------------------------------------------
 # IR data
@@ -65,6 +65,7 @@ class StateVar(Signal):
     init: int = 0
     next: str | None = None  # node name computing the next value
     cell: str = ""           # the netlist cell (read-port registers: `<memory cell>#rd<k>`)
+    q_bits: tuple = ()       # the register's output net bits (for netlist matching)
 
 
 @dataclass
@@ -399,6 +400,7 @@ class _Builder:
 
     def build(self):
         mod = self.mod
+        coarsen(mod)  # gate-level cells (from `read_liberty`) as 1-bit word-level cells
         for p in mod.ports.values():
             if p.direction == "inout":
                 raise Unsupported(f"inout port {p.name}")
@@ -650,7 +652,7 @@ class _Builder:
         origin = self.public_name(q) or c.name
         name = self.st_names.fresh(origin)
         init = self.init_of(q, origin)
-        var = StateVar(name, width, origin, init, cell=c.name)
+        var = StateVar(name, width, origin, init, cell=c.name, q_bits=tuple(q))
         self.states.append(var)
         if c.type == "$dff":
             self.drive(q, Ref("s", name), _where(c))

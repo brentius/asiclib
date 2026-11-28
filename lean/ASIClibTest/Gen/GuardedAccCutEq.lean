@@ -51,8 +51,6 @@ theorem next_eq (s : Gen.GuardedAcc.Cut.State) (i : Gen.GuardedAcc.Input) : abs 
 theorem out_eq (s : Gen.GuardedAcc.Cut.State) (i : Gen.GuardedAcc.Input) : Gen.GuardedAcc.Cut.out s i = Gen.GuardedAcc.out (abs s) i :=
   Output_ext (Gen.GuardedAcc.Cut.out s i) (Gen.GuardedAcc.out (abs s) i) (out_y0 s i) (out_y1 s i)
 
-theorem init_eq : abs Gen.GuardedAcc.Cut.init = Gen.GuardedAcc.init := rfl
-
 theorem u0_step (s : Gen.GuardedAcc.Cut.State) (i : Gen.GuardedAcc.Input) :
     (Gen.GuardedAcc.Cut.next s i).u0 = Gen.GuardedAcc.Cut.SatAcc.next s.u0 (Gen.GuardedAcc.Cut.u0_input s i) := by
   model_reduce [Gen.GuardedAcc.Cut.next, Gen.GuardedAcc.Cut.obs, Gen.GuardedAcc.Cut.out, Gen.GuardedAcc.Cut.u0_input, Gen.GuardedAcc.Cut.u1_input]
@@ -63,10 +61,17 @@ theorem u1_step (s : Gen.GuardedAcc.Cut.State) (i : Gen.GuardedAcc.Input) :
   model_reduce [Gen.GuardedAcc.Cut.next, Gen.GuardedAcc.Cut.obs, Gen.GuardedAcc.Cut.out, Gen.GuardedAcc.Cut.u0_input, Gen.GuardedAcc.Cut.u1_input]
   rfl
 
+/-- From any start state of `guarded_acc` and its image. -/
+theorem composed_eq_flat_from (c0 : Gen.GuardedAcc.Cut.State) :
+    BoundedRefines Gen.GuardedAcc.Cut.machine c0 Gen.GuardedAcc.machine (abs c0) noPrem :=
+  BoundedRefines.ofFns (stepC := Gen.GuardedAcc.Cut.next) (outC := Gen.GuardedAcc.Cut.out) (stepA := Gen.GuardedAcc.next)
+    (outA := Gen.GuardedAcc.out) abs next_eq out_eq rfl
+
+theorem init_eq : abs Gen.GuardedAcc.Cut.init = Gen.GuardedAcc.init := rfl
+
 /-- **The composed model equals the flat model**: equal outputs under every stimulus. -/
 theorem composed_eq_flat : BoundedRefines Gen.GuardedAcc.Cut.machine Gen.GuardedAcc.Cut.init Gen.GuardedAcc.machine Gen.GuardedAcc.init noPrem :=
-  BoundedRefines.ofFns (stepC := Gen.GuardedAcc.Cut.next) (outC := Gen.GuardedAcc.Cut.out) (stepA := Gen.GuardedAcc.next)
-    (outA := Gen.GuardedAcc.out) abs next_eq out_eq init_eq
+  init_eq ▸ composed_eq_flat_from Gen.GuardedAcc.Cut.init
 
 theorem flat_eq_composed : BoundedRefines Gen.GuardedAcc.machine Gen.GuardedAcc.init Gen.GuardedAcc.Cut.machine Gen.GuardedAcc.Cut.init noPrem :=
   composed_eq_flat.symm

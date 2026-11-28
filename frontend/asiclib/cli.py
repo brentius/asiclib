@@ -7,6 +7,7 @@
     asiclib gen design.toml -o M.lean      emit the Lean model (and M.manifest.json);
                                            with cuts also MCut.lean and MCutEq.lean
     asiclib cuts design.toml               prove the composed model equal to the flat one
+    asiclib netlist design.toml            prove the RTL equal to its gate-level netlist
     asiclib prove design.toml [-o MInv.lean]  prove the embedded assertions (IC3 + Lean)
     asiclib difftest design.toml           the model against iverilog, random stimulus
 """
@@ -113,7 +114,28 @@ def cmd_gen(args) -> int:
         eout.write_text(g.eq_text, encoding="utf-8")
         print(f"generated {cout} ({len(comp.instances)} cut instances of "
               f"{sorted({m.top for m in comp.submodels()})}) and {eout} (composed_eq_flat)")
+    if design.netlist and not args.flat:
+        from asiclib import netlist_eq
+        rtl, rtl_net, gate, gate_net = netlist_eq.build_pair(design, args.name, args.workdir)
+        gout = out.with_name(out.stem + "Netlist.lean")
+        geout = out.with_name(out.stem + "NetlistEq.lean")
+        g = netlist_eq.generate(rtl, rtl_net, gate, gate_net, fns, man.name,
+                                _lean_module(out, args.lean_root), _lean_module(gout, args.lean_root),
+                                netlist_eq.match_flops(rtl, rtl_net, gate, gate_net, design, args.workdir))
+        gout.write_text(g.comp_text, encoding="utf-8")
+        geout.write_text(g.eq_text, encoding="utf-8")
+        print(f"generated {gout} ({len(gate.states)} flops, {len(gate.nodes)} nodes) and {geout} "
+              f"(rtl_eq_netlist)")
     return 0
+
+
+def cmd_netlist(args) -> int:
+    from asiclib import netlist_eq
+    matches, result = netlist_eq.prove(_design(args), args.workdir)
+    inv = [m for m in matches if m.inverted]
+    print(f"matched {len(matches)} flops to RTL register bits ({len(inv)} stored inverted)")
+    print(result.render())
+    return 0 if result.ok else 1
 
 
 def cmd_cuts(args) -> int:
@@ -217,6 +239,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lean-root", help="the Lean source root, for imports (default: the `lean/` above -o)")
     p.add_argument("--workdir", help="keep Yosys's script and JSON here")
     p.set_defaults(func=cmd_gen)
+
+    p = sub.add_parser("netlist", help="prove the RTL equal to its gate-level netlist ([netlist])")
+    _add_design_args(p)
+    p.add_argument("--workdir", help="keep the generated Lean bundle and Yosys output here")
+    p.set_defaults(func=cmd_netlist)
 
     p = sub.add_parser("cuts", help="prove the composed (cut) model equal to the flat model")
     _add_design_args(p)

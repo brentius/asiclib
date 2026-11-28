@@ -1,0 +1,39 @@
+/* A tiny standard-cell library for ASIClib's tests (M5): only the logic
+   (`function`, `ff`) matters, so there is no timing. The cell set follows the
+   shapes of real libraries, including a flop with only an inverted output
+   (as ASAP7's DFFHQNx1) and one with an asynchronous active-low reset. */
+library (asiclib_demo) {
+  cell (INVx1)   { area : 1; pin (A) { direction : input; } pin (Y) { direction : output; function : "!A"; } }
+  cell (BUFx1)   { area : 1; pin (A) { direction : input; } pin (Y) { direction : output; function : "A"; } }
+  cell (NAND2x1) { area : 1; pin (A) { direction : input; } pin (B) { direction : input; }
+                   pin (Y) { direction : output; function : "!(A B)"; } }
+  cell (NOR2x1)  { area : 1; pin (A) { direction : input; } pin (B) { direction : input; }
+                   pin (Y) { direction : output; function : "!(A+B)"; } }
+  cell (AND2x1)  { area : 2; pin (A) { direction : input; } pin (B) { direction : input; }
+                   pin (Y) { direction : output; function : "A*B"; } }
+  cell (OR2x1)   { area : 2; pin (A) { direction : input; } pin (B) { direction : input; }
+                   pin (Y) { direction : output; function : "A+B"; } }
+  cell (XOR2x1)  { area : 3; pin (A) { direction : input; } pin (B) { direction : input; }
+                   pin (Y) { direction : output; function : "A^B"; } }
+  cell (XNOR2x1) { area : 3; pin (A) { direction : input; } pin (B) { direction : input; }
+                   pin (Y) { direction : output; function : "!(A^B)"; } }
+  cell (AOI21x1) { area : 2; pin (A1) { direction : input; } pin (A2) { direction : input; } pin (B) { direction : input; }
+                   pin (Y) { direction : output; function : "!((A1 A2)+B)"; } }
+  cell (OAI21x1) { area : 2; pin (A1) { direction : input; } pin (A2) { direction : input; } pin (B) { direction : input; }
+                   pin (Y) { direction : output; function : "!((A1+A2) B)"; } }
+  cell (MUX2x1)  { area : 3; pin (A) { direction : input; } pin (B) { direction : input; } pin (S) { direction : input; }
+                   pin (Y) { direction : output; function : "(A !S)+(B S)"; } }
+  cell (TIEHIx1) { area : 1; pin (H) { direction : output; function : "1"; } }
+  cell (TIELOx1) { area : 1; pin (L) { direction : output; function : "0"; } }
+  cell (DFFHQNx1) { area : 5;
+    ff (IQ, IQN) { clocked_on : "CLK"; next_state : "D"; }
+    pin (CLK) { direction : input; clock : true; }
+    pin (D)   { direction : input; }
+    pin (QN)  { direction : output; function : "IQN"; } }
+  cell (DFFRx1) { area : 6;
+    ff (IQ, IQN) { clocked_on : "CLK"; next_state : "D"; clear : "!RN"; }
+    pin (CLK) { direction : input; clock : true; }
+    pin (D)   { direction : input; }
+    pin (RN)  { direction : input; }
+    pin (Q)   { direction : output; function : "IQ"; } }
+}

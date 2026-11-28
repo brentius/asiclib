@@ -74,8 +74,6 @@ theorem next_eq (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) : abs (Gen.A
 theorem out_eq (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) : Gen.AccPair.Cut.out s i = Gen.AccPair.out (abs s) i :=
   Output_ext (Gen.AccPair.Cut.out s i) (Gen.AccPair.out (abs s) i) (out_q0 s i) (out_q1 s i) (out_any_wrap s i)
 
-theorem init_eq : abs Gen.AccPair.Cut.init = Gen.AccPair.init := rfl
-
 theorem u0_step (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
     (Gen.AccPair.Cut.next s i).u0 = Gen.AccPair.Cut.Acc.next s.u0 (Gen.AccPair.Cut.u0_input s i) := by
   model_reduce [Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input]
@@ -86,10 +84,17 @@ theorem u1_step (s : Gen.AccPair.Cut.State) (i : Gen.AccPair.Input) :
   model_reduce [Gen.AccPair.Cut.next, Gen.AccPair.Cut.out, Gen.AccPair.Cut.u0_input, Gen.AccPair.Cut.u1_input]
   rfl
 
+/-- From any start state of `acc_pair` and its image. -/
+theorem composed_eq_flat_from (c0 : Gen.AccPair.Cut.State) :
+    BoundedRefines Gen.AccPair.Cut.machine c0 Gen.AccPair.machine (abs c0) noPrem :=
+  BoundedRefines.ofFns (stepC := Gen.AccPair.Cut.next) (outC := Gen.AccPair.Cut.out) (stepA := Gen.AccPair.next)
+    (outA := Gen.AccPair.out) abs next_eq out_eq rfl
+
+theorem init_eq : abs Gen.AccPair.Cut.init = Gen.AccPair.init := rfl
+
 /-- **The composed model equals the flat model**: equal outputs under every stimulus. -/
 theorem composed_eq_flat : BoundedRefines Gen.AccPair.Cut.machine Gen.AccPair.Cut.init Gen.AccPair.machine Gen.AccPair.init noPrem :=
-  BoundedRefines.ofFns (stepC := Gen.AccPair.Cut.next) (outC := Gen.AccPair.Cut.out) (stepA := Gen.AccPair.next)
-    (outA := Gen.AccPair.out) abs next_eq out_eq init_eq
+  init_eq ▸ composed_eq_flat_from Gen.AccPair.Cut.init
 
 theorem flat_eq_composed : BoundedRefines Gen.AccPair.machine Gen.AccPair.init Gen.AccPair.Cut.machine Gen.AccPair.Cut.init noPrem :=
   composed_eq_flat.symm

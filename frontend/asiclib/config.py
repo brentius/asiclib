@@ -20,6 +20,11 @@ modules = []                    # module names kept as separate Lean models (M3)
 
 [blackboxes]
 modules = []                    # modules modelled only by a declared contract
+
+[netlist]                       # a gate-level netlist of the same design (M5)
+sources = ["gl/top.v"]
+liberty = ["lib/cells.lib"]     # cell meaning: `function` and `ff` groups
+top = "counter"                 # optional; default [design] top
 ```
 """
 
@@ -45,6 +50,9 @@ class Design:
     reset_active_low: bool = True
     cuts: list[str] = field(default_factory=list)
     blackboxes: list[str] = field(default_factory=list)
+    netlist: list[Path] = field(default_factory=list)
+    liberty: list[Path] = field(default_factory=list)
+    netlist_top: str | None = None
 
 
 def _expand(root: Path, patterns: list[str]) -> list[Path]:
@@ -72,7 +80,7 @@ def load(path: str | Path) -> Design:
     design = data.get("design")
     if not isinstance(design, dict) or "top" not in design or "sources" not in design:
         raise ASIClibError(f"{path}: [design] needs `top` and `sources`")
-    known = {"design", "clock", "reset", "cuts", "blackboxes"}
+    known = {"design", "clock", "reset", "cuts", "blackboxes", "netlist"}
     unknown = set(data) - known
     if unknown:
         raise ASIClibError(f"{path}: unknown sections {sorted(unknown)}")
@@ -88,6 +96,9 @@ def load(path: str | Path) -> Design:
         reset_active_low=bool(data.get("reset", {}).get("active_low", True)),
         cuts=list(data.get("cuts", {}).get("modules", [])),
         blackboxes=list(data.get("blackboxes", {}).get("modules", [])),
+        netlist=_expand(root, list(data.get("netlist", {}).get("sources", []))),
+        liberty=_expand(root, list(data.get("netlist", {}).get("liberty", []))),
+        netlist_top=data.get("netlist", {}).get("top"),
     )
 
 

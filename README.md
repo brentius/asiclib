@@ -22,7 +22,7 @@ takes intent from wherever that intent already lives:
 
 ## Status
 
-**M0 (skeleton), M1 (emitter), M2 (cell semantics + differential tests) M3 (cuts, with a proof that the composed model equals the flat one) and M4 (invariant certificates for embedded assertions, contracts between cuts) are done.** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
+**M0 (skeleton), M1 (emitter), M2 (cell semantics + differential tests) M3 (cuts, with a proof that the composed model equals the flat one) M4 (invariant certificates for embedded assertions, contracts between cuts) and M5 (RTL ≡ gate-level netlist on Liberty cells) are done.** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
 
 - **Lean library** (`lean/ASIClib/`). Built and kernel-checked. The generic
   theorems use only `propext` and `Quot.sound`.
@@ -56,6 +56,10 @@ takes intent from wherever that intent already lives:
     an inductive invariant, and Lean re-proves it. `--cuts` proves each cut
     once and emits the contracts
     ([docs/PLAN.md](docs/PLAN.md#invariant-certificates-m4)).
+  - `asiclib netlist` proves the RTL equal to its gate-level netlist. The cells
+    take their meaning from the Liberty `function`/`ff` groups, and flops are
+    matched to RTL register bits by name, or by simulated values
+    ([docs/PLAN.md](docs/PLAN.md#rtl--gate-level-netlist-m5)).
 
 Most of the Lean layer is lifted from the Metronome chip's verification and made
 generic. [docs/HARVEST.md](docs/HARVEST.md) records what came from where, and
@@ -72,6 +76,7 @@ asiclib inventory --top my_top -I rtl rtl/*.v    # without a design.toml
 asiclib gen examples/acc_pair/design.toml -o lean/ASIClibTest/Gen/AccPair.lean
 asiclib cuts examples/acc_pair/design.toml       # composed_eq_flat, checked by Lean
 asiclib prove examples/rr_arbiter/design.toml    # assertions: IC3 invariant, re-proved by Lean
+asiclib netlist examples/uart_tx/design.toml     # RTL ≡ its gate-level netlist
 lake build                                       # the Lean library and smoke tests
 python -m pytest                                 # frontend tests
 ```

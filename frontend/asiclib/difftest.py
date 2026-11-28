@@ -271,3 +271,47 @@ def difftest(design: Design, model: Model, cycles: int = 500, seed: int = 1,
         lean = run_lean(model, rows, work)
         rtl = run_verilog(design, model, rows, work)
     return compare(model, lean, rtl, cycles)
+
+
+def _lean_state_main(model: Model, namespace: str) -> str:
+    """A `main` printing every register (not memories) each cycle, before the step."""
+    fields = ", ".join(f"{s.name} := BitVec.ofNat {s.width} (v.getD {k} 0)"
+                       for k, s in enumerate(model.inputs))
+    names = emit_lean.state_names(model)
+    shows = "".join(f" ++ \" \" ++ bin s.{emit_lean.field_path(names, v.name, str)}" for v in model.states)
+    return f"""
+open {namespace} in
+def bin {{w : Nat}} (x : BitVec w) : String :=
+  String.ofList ((List.range w).reverse.map fun k => if x.getLsbD k then '1' else '0')
+
+open {namespace} in
+partial def loop (h : IO.FS.Stream) (s : State) : IO Unit := do
+  let line ← h.getLine
+  if line.isEmpty then return
+  let toks := (line.splitOn " ").map (fun t => String.ofList (t.toList.filter Char.isDigit))
+  let v : List Nat := (toks.filter (· ≠ "")).map String.toNat!
+  let i : Input := {{ {fields} }}
+  IO.println ("@st"{shows})
+  loop h (next s i)
+
+def main : IO Unit := do
+  loop (← IO.getStdin) {namespace}.init
+"""
+
+
+def state_trace(model: Model, rows: list[list[int]], work: Path) -> list[dict[str, str]]:
+    """Each cycle's registers (as bit strings, MSB first) of the Lean model under `rows`."""
+    lake = tools.require("lake")
+    ns = f"StateTrace.{model.name}"
+    src = work / f"StateTrace{model.name}.lean"
+    src.write_text(emit_lean.emit(model, ns) + _lean_state_main(model, ns), encoding="utf-8")
+    text = "".join("c " + " ".join(map(str, row)) + "\n" for row in rows)
+    result = tools.run([lake, "env", "lean", "--run", src], REPO, input=text)
+    if result.returncode != 0:
+        raise ASIClibError(f"the Lean model failed to run:\n{result.stdout.strip()[-3000:]}")
+    out = []
+    for line in result.stdout.splitlines():
+        if line.startswith("@st"):
+            vals = line.split()[1:]
+            out.append({v.name: x for v, x in zip(model.states, vals)})
+    return out

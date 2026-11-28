@@ -79,3 +79,41 @@ def elaborate(design: Design, workdir: str | Path | None = None) -> Netlist:
         data = json.loads(out_json.read_text(encoding="utf-8"))
     return Netlist.from_json(data, top=design.top, script=text, digest=source_digest(design),
                              log=result.stdout)
+
+
+def netlist_script(design: Design, out_json: Path) -> str:
+    """The recipe for a gate-level netlist (M5): the Liberty cells as
+    behavioural modules (`read_liberty` without `-lib`: `function` and `ff`
+    groups become gates and flip-flops), the netlist, then flattening. No
+    optimisation: the model is the netlist as written."""
+    if not design.netlist or not design.liberty:
+        raise ASIClibError("the design declares no gate-level netlist ([netlist] sources and liberty)")
+    lines = [f"read_liberty {_q(lib)}" for lib in design.liberty]
+    lines += [f"read_verilog -sv {_q(src)}" for src in design.netlist]
+    lines += [f"hierarchy -check -top {design.netlist_top or design.top}", "proc",
+              "flatten -noscopeinfo", "opt_clean", "dffunmap", "opt_clean", f"write_json {_q(out_json)}"]
+    return "\n".join(lines) + "\n"
+
+
+def netlist_digest(design: Design) -> str:
+    digest = hashlib.sha256()
+    for f in design.liberty + design.netlist:
+        digest.update(f.name.encode() + b"\0" + hashlib.sha256(f.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def elaborate_netlist(design: Design, workdir: str | Path | None = None) -> Netlist:
+    """The gate-level netlist, flattened onto the Liberty cells' behaviour."""
+    yosys = tools.require("yosys")
+    with tempfile.TemporaryDirectory(prefix="asiclib-gl-") as tmp:
+        work = (Path(workdir) if workdir else Path(tmp)).resolve()
+        work.mkdir(parents=True, exist_ok=True)
+        out_json = work / "netlist.json"
+        text = netlist_script(design, out_json)
+        (work / "netlist.ys").write_text(text, encoding="utf-8")
+        result = tools.run([yosys, "-q", "-s", work / "netlist.ys"], work)
+        if result.returncode != 0 or not out_json.is_file():
+            raise ASIClibError(f"Yosys failed on the netlist:\n{result.stdout.strip()}")
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+    return Netlist.from_json(data, top=design.netlist_top or design.top, script=text,
+                             digest=netlist_digest(design), log=result.stdout)

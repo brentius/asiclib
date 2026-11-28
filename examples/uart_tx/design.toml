@@ -9,3 +9,7 @@ port = "clk"
 [reset]
 port = "rst_n"
 active_low = true
+
+[netlist]
+sources = ["gl/uart_tx.v"]
+liberty = ["../lib/demo.lib"]

@@ -45,8 +45,8 @@ RTL ──Yosys (fixed recipe, hashed)──▶ netlist JSON ──emitter──
 | **M2** | `ASIClib.Cells`: every word-level cell with Yosys's signedness and width rules, `$mem_v2`, and differential tests against iverilog (per cell and per design) | **done** |
 | **M3** | Cuts (`keep_hierarchy`), generated wiring, and a proof that `composed_eq_flat` | **done** |
 | **M4** | Invariant certificates (PDR → Lean), plus contracts between cuts | **done** |
-| **M5** | Tier-0 equivalence: gate-level netlists with Liberty-derived cells, RTL ≡ netlist | next |
-| **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | |
+| **M5** | Tier-0 equivalence: gate-level netlists with Liberty-derived cells, RTL ≡ netlist | **done** |
+| **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | next |
 | **M7** | Validation: an unrelated small design end to end; Metronome as a client (its RTL ≡ LibreLane netlist, its scenarios re-proved on the generated model) | |
 
 ## Cuts (M3)
@@ -136,6 +136,49 @@ closed by `rfl` add nothing.
 **Limits (fail closed).** Memories, division, `$pow`, signed shift amounts and
 cut instances are not translated to BTOR2 (prove on the flat model). Liveness
 and `cover` are not handled.
+
+## RTL ≡ gate-level netlist (M5)
+
+A design's `[netlist]` section names a gate-level netlist and its Liberty
+files. `asiclib netlist design.toml` proves `rtl_eq_netlist`. `gen` also
+writes `MNetlist.lean` and `MNetlistEq.lean`.
+
+- **Cell meaning from Liberty.** The netlist recipe reads each Liberty file
+  with `read_liberty` without `-lib`, so every `function` and `ff` group
+  becomes Yosys gates and flip-flops. It then reads the netlist, flattens it
+  and applies no optimisation. `netlist.coarsen` rewrites the fine-grained
+  cells as the 1-bit word-level cells the emitter already models: `$_AOI3_`
+  and friends become a few cells, and `$_DFF_PN0_` becomes an `$adff`. A gate
+  netlist is then an ordinary generated model `Gen.M.Netlist`, sharing the
+  RTL's `Input`/`Output`. The trusted parts are Yosys's Liberty reader and the
+  library's `function`s, which are the library's own definition of its cells.
+- **Matching flops to RTL bits.**
+  - *By name* first: the names on the flop's output net, or on nets reached
+    through inverters and buffers, against the RTL nets that carry register
+    bits. An odd number of inverters means the bit is stored inverted.
+  - *By values* otherwise: synthesis may store a bit inverted, say a flop that
+    only clears holding a register that resets to 1, and drop the inverter,
+    leaving the true value nameless. Both models then run on the same random
+    stimulus with resets, and the flop takes the RTL bit, or its complement,
+    with the same values.
+
+  Matching only proposes the state map; the proof checks it. A flop with no
+  counterpart is an error.
+- **The proof** is M3's, generalised (`cuts.emit_map_equiv`): one lemma per
+  flop and per output, `model_reduce`, then `cone_eq` (`rfl` or `bv_decide`).
+  `rtl_eq_netlist_from c0` holds from every RTL start state and its image.
+  When the power-on states correspond, `rtl_eq_netlist` holds from the two
+  `init`s. With an inverted flop they do not, and that is physical: a flop's
+  power-on value is undefined. `ASIClibTest/UartNetlist.lean` re-proves the
+  UART all-bytes scenario on the netlist this way.
+- `examples/lib/demo.lib` is a small library for tests: ASAP7-like names, a
+  QN-only flop, a clear-only flop. `examples/uart_tx/gl/` is its synthesised
+  UART.
+
+Still open for real flows: scan flops, clock gates, multi-bit and set/reset
+flops, and macros, which must be blackboxes on both sides. Reset determinism
+(that every start state reaches one state after reset) would turn the `_from`
+form into a statement from the netlist's own power-on state.
 
 ## Speed budget (to measure in M1)
 
