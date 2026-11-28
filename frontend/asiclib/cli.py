@@ -166,7 +166,9 @@ def cmd_netlist(args) -> int:
     from asiclib import netlist_eq
     matches, result = netlist_eq.prove(_design(args), args.workdir)
     inv = [m for m in matches if m.inverted]
-    print(f"matched {len(matches)} flops to RTL register bits ({len(inv)} stored inverted)")
+    exprs = [m for m in matches if m.net is not None]
+    print(f"matched {len(matches)} flops to RTL state ({len(matches) - len(exprs)} register bits, "
+          f"{len(exprs)} RTL expressions, {len(inv)} stored inverted)")
     print(result.render())
     return 0 if result.ok else 1
 

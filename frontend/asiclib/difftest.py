@@ -25,7 +25,7 @@ import tempfile
 from asiclib import emit_lean, tools
 from asiclib.config import Design
 from asiclib.errors import ASIClibError
-from asiclib.ir import Model
+from asiclib.ir import Model, Ref
 
 REPO = Path(__file__).resolve().parents[2]  # the source checkout; tools.lean_root() at run time
 
@@ -350,12 +350,14 @@ def difftest(design: Design, model: Model, cycles: int = 500, seed: int = 1,
     return compare(model, lean, rtl, cycles)
 
 
-def _lean_state_main(model: Model, namespace: str) -> str:
-    """A `main` printing every register (not memories) each cycle, before the step."""
+def _lean_state_main(model: Model, namespace: str, probes: list[str] = ()) -> str:
+    """A `main` printing every register (not memories) each cycle, before the step,
+    then each probe (a def from `emit_lean.probe_def`, taking the state)."""
     fields = ", ".join(f"{s.name} := BitVec.ofNat {s.width} (v.getD {k} 0)"
                        for k, s in enumerate(model.inputs))
     names = emit_lean.state_names(model)
     shows = "".join(f" ++ \" \" ++ bin s.{emit_lean.field_path(names, v.name, str)}" for v in model.states)
+    shows += "".join(f" ++ \" \" ++ bin ({p} s)" for p in probes)
     return f"""
 open {namespace} in
 def bin {{w : Nat}} (x : BitVec w) : String :=
@@ -378,17 +380,37 @@ def main : IO Unit := do
 
 def state_trace(model: Model, rows: list[list[int]], work: Path) -> list[dict[str, str]]:
     """Each cycle's registers (as bit strings, MSB first) of the Lean model under `rows`."""
+    return state_probe_trace(model, rows, work)[0]
+
+
+def state_probe_trace(model: Model, rows: list[list[int]], work: Path,
+                      probes: dict[str, tuple[Ref, int]] | None = None
+                      ) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
+    """The registers per cycle, and the bit each probe takes, where a probe is
+    `(wire Ref, bit)` evaluated on that cycle's state (`emit_lean.probe_def`)."""
     lake = tools.require("lake")
     ns = f"StateTrace.{model.name}"
+    probes = probes or {}
+    defs: list[str] = []
+    for name, (ref, bit) in probes.items():
+        lines, _ = emit_lean.probe_def(model, name, ref, bit)
+        defs += lines
     src = work / f"StateTrace{model.name}.lean"
-    src.write_text(emit_lean.emit(model, ns) + _lean_state_main(model, ns), encoding="utf-8")
+    text = emit_lean.emit(model, ns)
+    if defs:
+        # inside the model namespace, so `State` and `Cells` mean what they do there
+        head, tail = text.rsplit(f"end {ns}", 1)
+        text = head + "\n".join(defs) + f"\nend {ns}" + tail
+    src.write_text(text + _lean_state_main(model, ns, list(probes)), encoding="utf-8")
     text = "".join("c " + " ".join(map(str, row)) + "\n" for row in rows)
     result = tools.run([lake, "env", "lean", "--run", src], tools.lean_root(), input=text)
     if result.returncode != 0:
         raise ASIClibError(f"the Lean model failed to run:\n{result.stdout.strip()[-3000:]}")
-    out = []
+    out, values = [], {p: [] for p in probes}
     for line in result.stdout.splitlines():
         if line.startswith("@st"):
             vals = line.split()[1:]
             out.append({v.name: x for v, x in zip(model.states, vals)})
-    return out
+            for k, p in enumerate(probes):
+                values[p].append(vals[len(model.states) + k])
+    return out, values

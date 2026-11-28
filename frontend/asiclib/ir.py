@@ -140,6 +140,10 @@ class Model:
     blackboxes: dict[str, list[str]] = field(default_factory=dict)  # kind -> instance order
     instances: list[Instance] = field(default_factory=list)
     checks: list[Check] = field(default_factory=list)
+    # netlist bit -> (space, name, bit) of the signal carrying it. Netlist
+    # equivalence uses it to find the model value behind a named RTL net bit
+    # (a wire may be an arbitrary combinational function of state).
+    bit_refs: dict = field(default_factory=dict)
 
     def asserts(self) -> list[Check]:
         """What must be proved. A flattened submodule's `assume` is a claim about
@@ -592,10 +596,19 @@ class _Builder:
             self.outputs.append((sig, self.bus(bits, f"blackbox input {origin}")))
 
         self.assumptions.insert(0, "one clock edge per step; inputs change only just after an edge")
-        return Model(self.name, mod.name, self.net.digest, self.net.script, self.clock_name,
-                     self.inputs, self.outputs, self.states, self.memories, self.order(),
-                     self.xsites, self.assumptions, polarity == {0}, self.blackbox_order,
-                     self.instances, self.checks)
+        model = Model(self.name, mod.name, self.net.digest, self.net.script, self.clock_name,
+                      self.inputs, self.outputs, self.states, self.memories, self.order(),
+                      self.xsites, self.assumptions, polarity == {0}, self.blackbox_order,
+                      self.instances, self.checks)
+        # Every net bit that resolves to a model signal, for netlist matching
+        # (`$concat`/`$slice` aliases are followed).
+        refs = {}
+        for bit in set(self.driver) | set(self.alias):
+            r = self.resolve(bit)
+            if not isinstance(r, str):
+                refs[bit] = (r[0].space, r[0].name, r[1])
+        model.bit_refs = refs
+        return model
 
     # -- embedded checks ----------------------------------------------------------
 
