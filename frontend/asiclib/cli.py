@@ -229,7 +229,7 @@ def cmd_difftest(args) -> int:
         model = cuts.build_both(design, workdir=args.workdir)[1]
     else:
         model = ir.build(elaborate(dataclasses.replace(design, cuts=[]), args.workdir), design)
-    result = difftest.difftest(design, model, args.cycles, args.seed, args.workdir)
+    result = difftest.difftest(design, model, args.cycles, args.seed, args.workdir, args.reset_cycles)
     print(f"difftest {model.top} (seed {args.seed}): {result.render()}")
     return 0 if result.ok else 1
 
@@ -299,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("difftest", help="compare the generated model with iverilog on random stimulus")
     _add_design_args(p)
     p.add_argument("--cycles", type=int, default=500)
+    p.add_argument("--reset-cycles", type=int, default=2, help="cycles the reset is held at the start")
     p.add_argument("--cut", action="store_true", help="test the composed (cut) model instead")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--workdir", help="keep the generated testbench, Lean file and Yosys output here")

@@ -263,8 +263,8 @@ def difftest_any(design: Design, model: Model, netlist_json: Path, cycles: int =
 
 
 def difftest(design: Design, model: Model, cycles: int = 500, seed: int = 1,
-             workdir: str | Path | None = None) -> Result:
-    rows = stimulus(model, cycles, seed, design.reset, design.reset_active_low)
+             workdir: str | Path | None = None, reset_cycles: int = 2) -> Result:
+    rows = stimulus(model, cycles, seed, design.reset, design.reset_active_low, reset_cycles)
     with tempfile.TemporaryDirectory(prefix="asiclib-diff-") as tmp:
         work = Path(workdir).resolve() if workdir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)

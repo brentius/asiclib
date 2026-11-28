@@ -89,9 +89,27 @@ namespace ASIClib.Equiv
 
 open Lean Meta Elab Tactic
 
+/-- Field `idx` of a constructor application, if `s` is one. -/
+def ctorField? (s : Expr) (idx : Nat) : MetaM (Option Expr) := do
+  let .const c _ := s.getAppFn | return none
+  let some (.ctorInfo ci) := (← getEnv).find? c | return none
+  if s.getAppNumArgs != ci.numParams + ci.numFields then return none
+  return some (s.getArg! (ci.numParams + idx))
+
 /-- Head-reduce `e` through the definitions in `unfold`, `let`, beta and
-projections of constructor applications; anything else is left as it is. -/
-partial def headModel (unfold : NameSet) (e : Expr) : MetaM Expr := do
+projections of constructor applications; anything else is left as it is.
+Results are memoised in `cache` (one per goal): a chunked model projects
+hundreds of fields out of the same chunk application, and unfolding that
+chunk's whole `let` telescope once per field is what made large goals slow. -/
+partial def headModel (unfold : NameSet) (cache : IO.Ref (Std.HashMap Expr Expr)) (e : Expr) :
+    MetaM Expr := do
+  if let some r := (← cache.get)[e]? then return r
+  let r ← headModel1 unfold cache e
+  cache.modify (·.insert e r)
+  return r
+where
+  headModel1 (unfold : NameSet) (cache : IO.Ref (Std.HashMap Expr Expr)) (e : Expr) : MetaM Expr := do
+  let headModel := fun (_ : NameSet) (x : Expr) => ASIClib.Equiv.headModel unfold cache x
   match e with
   | .mdata _ b => headModel unfold b
   | .letE .. =>
@@ -128,17 +146,12 @@ partial def headModel (unfold : NameSet) (e : Expr) : MetaM Expr := do
           return ← headModel unfold fld
     return e
   | _ => return e
-where
-  ctorField? (s : Expr) (idx : Nat) : MetaM (Option Expr) := do
-    let .const c _ := s.getAppFn | return none
-    let some (.ctorInfo ci) := (← getEnv).find? c | return none
-    if s.getAppNumArgs != ci.numParams + ci.numFields then return none
-    return some (s.getArg! (ci.numParams + idx))
 
 /-- Reduce every subterm of `e` with `headModel`, sharing results. -/
-def reduceModel (unfold : NameSet) (e : Expr) : MetaM Expr :=
+def reduceModel (unfold : NameSet) (e : Expr) : MetaM Expr := do
+  let cache ← IO.mkRef ({} : Std.HashMap Expr Expr)
   transform e (post := fun x => do
-    let y ← headModel unfold x
+    let y ← headModel unfold cache x
     return if y == x then .done x else .visit y)
 
 /-- `model_reduce [f, g, ...]`: rewrite the goal to its cone through `f, g, ...`. -/

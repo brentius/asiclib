@@ -193,6 +193,11 @@ def _step_lemmas(comp: Model, cns: str, fns: str, cdefs: list[str]) -> list[str]
     return lines
 
 
+# Above this many registers, prove them `GROUP` at a time (see `emit_map_equiv`).
+GROUP_ABOVE = 400
+GROUP = 64
+
+
 def _lemma_name(kind: str, path: str) -> str:
     return f"{kind}_{path.replace('.', '_')}"
 
@@ -241,12 +246,29 @@ def emit_map_equiv(tgt: Model, tns: str, src: Model, sns: str, matches: list[tup
     lines.append("")
     cns, fns = sns, tns  # the lemma text below is shared with M3
     tac = f"model_reduce [{unfold}]"
-    for field, path, expr, kind in matches:
-        name = _lemma_name("next", path)
-        closer = "cone_eq" if kind == "reg" else "first | with_reducible rfl | (congr 1 <;> cone_eq)"
-        lines += [f"theorem {name} (s : {cns}.State) (i : {fns}.Input) :",
-                  f"    (abs ({cns}.next s i)).{path} = ({fns}.next (abs s) i).{path} := by",
-                  f"  {tac}", f"  {closer}", ""]
+    group = GROUP if len(matches) > GROUP_ABOVE else 1
+    for g0 in range(0, len(matches), group):
+        grp = matches[g0:g0 + group]
+        if len(grp) == 1:
+            field, path, expr, kind = grp[0]
+            closer = "cone_eq" if kind == "reg" else "first | with_reducible rfl | (congr 1 <;> cone_eq)"
+            lines += [f"theorem {_lemma_name('next', path)} (s : {cns}.State) (i : {fns}.Input) :",
+                      f"    (abs ({cns}.next s i)).{path} = ({fns}.next (abs s) i).{path} := by",
+                      f"  {tac}", f"  {closer}", ""]
+            continue
+        # one reduction for the whole group: on a large model, unfolding the two
+        # steps and `abs` costs far more than any one register's cone
+        gname = f"next_group{g0 // group}"
+        eqs = [f"(abs ({cns}.next s i)).{p} = ({fns}.next (abs s) i).{p}" for _, p, _, _ in grp]
+        lines += [f"theorem {gname} (s : {cns}.State) (i : {fns}.Input) :",
+                  "    " + " ∧\n    ".join(eqs) + " := by", f"  {tac}",
+                  "  refine ⟨" + ", ".join("?_" for _ in grp) + "⟩",
+                  "  all_goals first | with_reducible rfl | cone_eq | (congr 1 <;> cone_eq)", ""]
+        for k, (_, p, _, _) in enumerate(grp):
+            proj = "".join(".2" for _ in range(k)) + (".1" if k < len(grp) - 1 else "")
+            lines += [f"theorem {_lemma_name('next', p)} (s : {cns}.State) (i : {fns}.Input) :",
+                      f"    (abs ({cns}.next s i)).{p} = ({fns}.next (abs s) i).{p} :=",
+                      f"  ({gname} s i){proj}", ""]
     for p in out_paths:
         name = _lemma_name("out", p)
         lines += [f"theorem {name} (s : {cns}.State) (i : {fns}.Input) :",

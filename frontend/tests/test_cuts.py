@@ -129,3 +129,12 @@ def test_checked_in_cut_models_are_fresh(tmp_path):
     checked = REPO / "lean" / "ASIClibTest" / "Gen"
     for name in ("AccPair.lean", "AccPairCut.lean", "AccPairCutEq.lean", "AccPair.manifest.json"):
         assert (out.parent / name).read_text(encoding="utf-8") == (checked / name).read_text(encoding="utf-8"), name
+
+
+@needs_tools
+def test_grouped_register_lemmas(tmp_path, monkeypatch):
+    """Large models prove registers in groups sharing one reduction."""
+    monkeypatch.setattr(cuts, "GROUP_ABOVE", 1)
+    monkeypatch.setattr(cuts, "GROUP", 2)
+    result = cuts.prove(config.load(ACC), tmp_path)
+    assert result.ok, result.render()
