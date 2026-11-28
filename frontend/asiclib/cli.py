@@ -229,8 +229,12 @@ def cmd_difftest(args) -> int:
         model = cuts.build_both(design, workdir=args.workdir)[1]
     else:
         model = ir.build(elaborate(dataclasses.replace(design, cuts=[]), args.workdir), design)
-    result = difftest.difftest(design, model, args.cycles, args.seed, args.workdir, args.reset_cycles)
-    print(f"difftest {model.top} (seed {args.seed}): {result.render()}")
+    rows = difftest.read_stimulus(model, args.stimulus) if args.stimulus else None
+    result = difftest.difftest(design, model, args.cycles, args.seed, args.workdir, args.reset_cycles,
+                               rows=rows, trace_out=args.trace, timeout=args.timeout,
+                               zero_init=args.zero_init, rtl_trace_out=args.rtl_trace)
+    src = f"stimulus {args.stimulus}" if args.stimulus else f"seed {args.seed}"
+    print(f"difftest {model.top} ({src}): {result.render()}")
     return 0 if result.ok else 1
 
 
@@ -302,6 +306,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--reset-cycles", type=int, default=2, help="cycles the reset is held at the start")
     p.add_argument("--cut", action="store_true", help="test the composed (cut) model instead")
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--stimulus", help="input vectors from a file (header of input names, one row per "
+                                      "cycle) instead of random stimulus")
+    p.add_argument("--trace", help="write the model's output trace here")
+    p.add_argument("--rtl-trace", help="write iverilog's output trace here")
+    p.add_argument("--zero-init", action="store_true",
+                   help="simulate the RTL with every register and memory starting at 0, as the model does "
+                        "(separates power-on x effects from model mismatches)")
+    p.add_argument("--timeout", type=float, default=900, help="seconds for each simulator")
     p.add_argument("--workdir", help="keep the generated testbench, Lean file and Yosys output here")
     p.set_defaults(func=cmd_difftest)
 

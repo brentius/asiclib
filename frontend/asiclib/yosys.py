@@ -19,6 +19,7 @@ so a generated model always names the exact netlist it came from:
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 import re
@@ -57,8 +58,10 @@ def _defined_modules(design: Design) -> set[str]:
     return names
 
 
-def script(design: Design, out_json: Path) -> str:
-    """The Yosys script for `design`."""
+def script(design: Design, out_json: Path, read_dff: bool = True) -> str:
+    """The Yosys script for `design`. `read_dff=False` keeps the registers in front
+    of or behind a memory read port as flip-flops (`memory -nordff`), as a
+    synthesis flow that maps its ROMs to logic leaves them: for netlist comparison."""
     lines = []
     flags = " ".join([f"-I{_bare(d)}" for d in design.include_dirs] +
                      [f"-D{k}={v}" if v != "" else f"-D{k}" for k, v in design.defines.items()])
@@ -82,7 +85,7 @@ def script(design: Design, out_json: Path) -> str:
     for module in design.cuts:
         lines.append(f"setattr -mod -set keep_hierarchy 1 {module} $paramod\\{module}\\*")
     lines.append("proc")
-    lines += ["memory -nomap", "flatten -noscopeinfo", "opt_expr", "opt_clean", "dffunmap", "opt_clean",
+    lines += ["memory -nomap" + ("" if read_dff else " -nordff"), "flatten -noscopeinfo", "opt_expr", "opt_clean", "dffunmap", "opt_clean",
               f"write_json {_q(out_json)}"]
     return "\n".join(lines) + "\n"
 
@@ -95,18 +98,39 @@ def source_digest(design: Design) -> str:
     return digest.hexdigest()
 
 
-def elaborate(design: Design, workdir: str | Path | None = None) -> Netlist:
+def check_log(text: str) -> None:
+    """Fail closed on what Yosys's front end does silently.
+
+    A memory lane that is constant `x` (never written, no initial contents) has
+    no meaning in a working design; it is what Yosys leaves when it drops the
+    writes to an unpacked array, e.g. an output port connected to a
+    concatenation of array elements (`.q({x[n], y[n]})`): iverilog and
+    Verilator drive the elements, Yosys silently does not, so the model (and a
+    Yosys-synthesised chip) would differ from simulation."""
+    lanes = sorted(set(re.findall(r"^(\S+): removing const-x lane", text, re.M)))
+    if lanes:
+        raise ASIClibError(
+            "Yosys found memories that are never written and have no initial contents: "
+            + ", ".join(lanes[:10]) + (" ..." if len(lanes) > 10 else "")
+            + ". Yosys's front end drops writes to an unpacked array through an output port "
+              "connected to a concatenation of its elements (`.q({x[n], y[n]})`); connect a "
+              "packed vector and split it with an `assign` instead")
+
+
+def elaborate(design: Design, workdir: str | Path | None = None, read_dff: bool = True) -> Netlist:
     """Run Yosys on `design` and return the parsed netlist."""
     yosys = tools.require("yosys")
     with tempfile.TemporaryDirectory(prefix="asiclib-") as tmp:
         work = (Path(workdir) if workdir else Path(tmp)).resolve()
         work.mkdir(parents=True, exist_ok=True)
         out_json = work / "design.json"
-        text = script(design, out_json)
+        text = script(design, out_json, read_dff)
         (work / "elaborate.ys").write_text(text, encoding="utf-8")
-        result = tools.run([yosys, "-q", "-s", work / "elaborate.ys"], work)
+        log = work / "elaborate.log"
+        result = tools.run([yosys, "-q", "-l", log, "-s", work / "elaborate.ys"], work)
         if result.returncode != 0 or not out_json.is_file():
             raise ASIClibError(f"Yosys elaboration failed:\n{result.stdout.strip()}")
+        check_log(log.read_text(encoding="utf-8", errors="replace") if log.is_file() else "")
         data = json.loads(out_json.read_text(encoding="utf-8"))
     return Netlist.from_json(data, top=design.top, script=text, digest=source_digest(design),
                              log=result.stdout)
@@ -119,8 +143,22 @@ def netlist_script(design: Design, out_json: Path) -> str:
     optimisation: the model is the netlist as written."""
     if not design.netlist or not design.liberty:
         raise ASIClibError("the design declares no gate-level netlist ([netlist] sources and liberty)")
-    lines = [f"read_liberty {_q(lib)}" for lib in design.liberty]
+    # cells whose outputs have no `function` (clock gates written as a statetable) are skipped;
+    # a netlist that instantiates one then fails `hierarchy -check`, so this stays fail-closed
+    lines = [f"read_liberty -ignore_miss_func {_q(lib)}" for lib in design.liberty]
     lines += [f"read_verilog -sv {_q(src)}" for src in design.netlist]
+    # declared clock gates that are library cells with no `function` (statetable ICGs): pins only;
+    # the IR models their gated clocks as enables, exactly as on the RTL side
+    defined = _defined_modules(replace(design, sources=design.netlist))
+    for module, pins in design.clock_gates.items():
+        if module in defined:
+            lines.append(f"blackbox {module}")
+        else:
+            ports = [f"input {p}" for p in [pins["clock"]] + pins["enable"]] + [f"output {pins['gated']}"]
+            lines += ["read_verilog -lib -overwrite <<EOT", f"module {module}({', '.join(ports)}); endmodule", "EOT"]
+    for module in design.blackboxes:
+        if module in defined:
+            lines.append(f"blackbox {module}")
     lines += [f"hierarchy -check -top {design.netlist_top or design.top}", "proc",
               "flatten -noscopeinfo", "opt_clean", "dffunmap", "opt_clean", f"write_json {_q(out_json)}"]
     return "\n".join(lines) + "\n"

@@ -22,7 +22,7 @@ takes intent from wherever that intent already lives:
 
 ## Status
 
-**M0 (skeleton), M1 (emitter), M2 (cell semantics + differential tests) M3 (cuts, with a proof that the composed model equals the flat one) M4 (invariant certificates for embedded assertions, contracts between cuts) and M5 (RTL ≡ gate-level netlist on Liberty cells) are done. M6 has clock gates and design views; in M7, the ns_mu accelerator core (10k registers) has its synthesis view proved equal to its simulation view ([clients/ns_mu](clients/ns_mu/README.md)).** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
+**M0 (skeleton), M1 (emitter), M2 (cell semantics + differential tests) M3 (cuts, with a proof that the composed model equals the flat one) M4 (invariant certificates for embedded assertions, contracts between cuts) and M5 (RTL ≡ gate-level netlist on Liberty cells) are done. M6 has clock gates, latches on gated clocks and design views. In M7, the ns_mu accelerator core (10k registers) has its synthesis view proved equal to its simulation view, and a real-data difftest found a silent Yosys front-end bug in its RTL ([clients/ns_mu](clients/ns_mu/README.md)); Metronome v4.0, with its 2,112-latch configuration bank, is modelled and difftested ([clients/metronome](clients/metronome/README.md)).** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
 
 - **Lean library** (`lean/ASIClib/`). Built and kernel-checked. The generic
   theorems use only `propext` and `Quot.sound`.

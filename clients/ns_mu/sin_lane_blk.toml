@@ -1,0 +1,25 @@
+# ns_mu v3 sin_lane_blk (hardened macro) against its ORFS ASAP7 netlist.
+# Netlist: ns-accel data/raw/v3/hier_ii40_macros_1000ps_TC_20261105-221247 (ORFS 26Q4-233, Yosys 0.68).
+# Liberty: ASAP7 RVT TT (fetch with `python fetch_asap7.py`; not committed).
+[design]
+name = "sin_lane_blk"
+top = "sin_lane_blk"
+sources = ["../../../ns-accel/code/rtl/v3/hier/sin_lane_blk.sv",
+           "../../../ns-accel/code/rtl/v3/rtl/sin_lane.sv",
+           "../../../ns-accel/code/rtl/v3/rtl/act_post.sv",
+           "../../../ns-accel/code/rtl/v3/rtl/rsat.sv",
+           "../../../ns-accel/code/rtl/v3/rtl/gen/sin_rom.sv",
+           "../../../ns-accel/code/rtl/v3/rtl/gen/tanh_rom.sv"]
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst"
+active_low = false
+
+[netlist]
+sources = ["../../../ns-accel/data/raw/v3/hier_ii40_macros_1000ps_TC_20261105-221247/results/nsv3_ii40_sin_lane_blk/1_2_yosys.v"]
+liberty = ["asap7/asap7sc7p5t_AO_RVT_TT_nldm_211120.lib", "asap7/asap7sc7p5t_INVBUF_RVT_TT_nldm_220122.lib",
+           "asap7/asap7sc7p5t_OA_RVT_TT_nldm_211120.lib", "asap7/asap7sc7p5t_SIMPLE_RVT_TT_nldm_211120.lib",
+           "asap7/asap7sc7p5t_SEQ_RVT_TT_nldm_220123.lib"]

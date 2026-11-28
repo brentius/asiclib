@@ -508,8 +508,14 @@ class _Builder:
 
         # registers and memories
         reg_cells = [c for c in mod.cells.values() if c.type in ("$dff", "$adff")]
+        self.reg_of: dict[Ref, StateVar] = {}   # a register's read value (its `s` field or arst wire)
         for c in reg_cells:
             self.register(c)
+        for c in mod.cells.values():   # after the registers: a latch reads their next values
+            if c.type in ("$dlatch", "$adlatch"):
+                self.latch(c)
+            elif c.type in ("$dlatchsr", "$sr"):
+                raise Unsupported(f"{_where(c)}: {c.type} is not modelled")
         for c in mod.cells.values():
             if c.type == "$mem_v2":
                 self.memory(c, clk_bit)
@@ -521,7 +527,8 @@ class _Builder:
 
         # combinational cells: claim outputs first, fill arguments after
         for c in mod.cells.values():
-            if (not c.internal or c.type in self.cuts or c.type in ("$dff", "$adff", "$mem_v2")
+            if (not c.internal or c.type in self.cuts
+                    or c.type in ("$dff", "$adff", "$mem_v2", "$dlatch", "$adlatch")
                     or (c.type in IGNORED and c.type not in CHECKS)):
                 continue
             if c.type in ALIASES:
@@ -564,7 +571,8 @@ class _Builder:
                     raise Unsupported(f"the gated clock of {gname} drives output {p.name}")
             for c in mod.cells.values():
                 for port, bits in c.connections.items():
-                    if gbit in bits and not (c.type in ("$dff", "$adff") and port == "CLK") \
+                    if gbit in bits and not ((c.type in ("$dff", "$adff") and port == "CLK")
+                                             or (c.type in ("$dlatch", "$adlatch") and port == "EN")) \
                             and c.port_directions.get(port, "input") == "input":
                         raise Unsupported(f"the gated clock of {gname} is used by {_where(c)} port {port} "
                                           f"(only flip-flop clocks are modelled)")
@@ -700,6 +708,7 @@ class _Builder:
             return [Piece(var.width, Ref("w", w), 0)]
 
         if c.type == "$dff":
+            self.reg_of[Ref("s", name)] = var
             self.drive(q, Ref("s", name), _where(c))
             def fill(c=c, var=var):
                 nxt = self.fresh_wire("n")
@@ -707,6 +716,7 @@ class _Builder:
                 var.next = nxt
         else:
             eff = self.names.fresh(f"q_{name}")
+            self.reg_of[Ref("w", eff)] = var
             self.drive(q, Ref("w", eff), _where(c))
             pol = bool(c.param("ARST_POLARITY"))
             rv = _bits_value(c.parameters["ARST_VALUE"], f"{_where(c)} ARST_VALUE", self.xsites)
@@ -718,6 +728,103 @@ class _Builder:
                 self.node(nxt, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv), data()], _where(c))
                 var.next = nxt
         self.deferred.append(fill)
+
+    # -- latches on gated clocks ------------------------------------------------------
+
+    def next_bus(self, bits, what: str) -> Bus:
+        """The value of `bits` just after the clock edge: each bit must be a
+        flip-flop's output (or a constant), read as that flip-flop's next value."""
+        pieces: list[Piece] = []
+        for bit in bits:
+            r = self.resolve(bit)
+            if isinstance(r, str):
+                if r not in ("0", "1"):
+                    raise Unsupported(f"{what}: constant {r!r}")
+                pieces.append(Piece(1, None, 0, int(r)))
+                continue
+            piece = self._next_piece(Piece(1, r[0], r[1]), 0)
+            if piece is None:
+                raise Unsupported(f"{what}: net {self.netname(bit)} is not a flip-flop output "
+                                  f"(a latch on a gated clock must be fed straight from flip-flops, "
+                                  f"through inverters and buffers at most)")
+            pieces.append(piece)
+        return pieces
+
+    def _next_piece(self, p: Piece, depth: int) -> Piece | None:
+        """A 1-bit piece's value just after the edge: a flip-flop's next value,
+        through 1-bit inverters and buffers (a gate netlist's `!RESET_B`)."""
+        if p.ref is None:
+            return p
+        var = self.reg_of.get(p.ref)
+        if var is not None:
+            return Piece(1, Ref("w", var.next), p.lo) if var.next else None
+        node = self.nodes.get(p.ref.name) if p.ref.space == "w" else None
+        if node is None or depth > 64 or node.op not in ("not", "pos") or node.width != 1:
+            return None
+        arg = node.args[2]
+        if len(arg) != 1 or arg[0].length != 1:
+            return None
+        inner = self._next_piece(arg[0], depth + 1)
+        if inner is None or node.op == "pos":
+            return inner
+        w = self.fresh_wire("ln")
+        self.node(w, 1, "not", [False, 1, [inner]], node.origin)
+        return Piece(1, Ref("w", w), 0)
+
+    def latch(self, c: Cell) -> None:
+        """A latch whose enable is a declared clock gate's output (`GCLK = CLK &
+        enable latched while CLK is low`). It is transparent only in the high
+        phase after a rising edge on which the gate's enable was high, and closes
+        on the falling edge, so at cycle level it is a register: `next = en ? D' :
+        q`, where D' is D just after the edge. D (and the clear) must come
+        straight from flip-flops, so D' is their next value; an async clear acts
+        on the value read in the cycle like an `$adff`'s."""
+        en = c.connections["EN"]
+        gate = self.gates.get(en[0]) if len(en) == 1 else None
+        if gate is None:
+            raise Unsupported(f"{_where(c)}: a latch whose enable is not a declared clock gate's output "
+                              f"(only latches on gated clocks are modelled: see [clock_gates])")
+        if not c.param("EN_POLARITY"):
+            raise Unsupported(f"{_where(c)}: a latch transparent while its gated clock is low")
+        if self.edge != 1:
+            raise Unsupported(f"{_where(c)}: a latch on a gated clock in a falling-edge design")
+        q, width = c.connections["Q"], c.param("WIDTH")
+        origin = self.public_name(q) or c.name
+        name = self.st_names.fresh(origin)
+        var = StateVar(name, width, origin, self.init_of(q, origin), cell=c.name, q_bits=tuple(q))
+        self.states.append(var)
+        eff = rv = pol = None
+        held = [Piece(width, Ref("s", name), 0)]
+        if c.type == "$adlatch":
+            eff = self.names.fresh(f"q_{name}")
+            self.drive(q, Ref("w", eff), _where(c))
+            pol = bool(c.param("ARST_POLARITY"))
+            rv = _bits_value(c.parameters["ARST_VALUE"], f"{_where(c)} ARST_VALUE", self.xsites)
+            held = [Piece(width, Ref("w", eff), 0)]
+        else:
+            self.drive(q, Ref("s", name), _where(c))
+
+        def fill(c=c, var=var, held=held, eff=eff, pol=pol, rv=rv):
+            d = self.next_bus(c.connections["D"], _where(c) + " D")
+            data = self.fresh_wire("le")
+            self.node(data, var.width, "mux", [held, d, self.gate_enable(c.connections["EN"][0])], _where(c))
+            nxt = self.fresh_wire("n")
+            if c.type == "$adlatch":
+                rst = self.bus(c.connections["ARST"], _where(c) + " ARST")
+                rst_next = self.next_bus(c.connections["ARST"], _where(c) + " ARST")
+                self.node(eff, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv),
+                                                   [Piece(var.width, Ref("s", var.name), 0)]], _where(c))
+                self.node(nxt, var.width, "arst", [pol, rst_next, Piece(var.width, None, 0, rv),
+                                                   [Piece(var.width, Ref("w", data), 0)]], _where(c))
+            else:
+                self.node(nxt, var.width, "bus", [[Piece(var.width, Ref("w", data), 0)]], _where(c))
+            var.next = nxt
+        self.deferred.append(fill)
+        note = ("a latch on a gated clock is transparent in the high phase after a rising edge whose gate "
+                "enable was high and closes on the falling edge; it is modelled as a register taking the "
+                "next values of the flip-flops feeding it (inputs never reach it directly)")
+        if note not in self.assumptions:
+            self.assumptions.append(note)
 
     # -- clock gates ----------------------------------------------------------------
 

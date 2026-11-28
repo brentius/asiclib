@@ -1,0 +1,15 @@
+# Latches on gated clocks (M6): Metronome's configuration bank, one clock gate per byte.
+[design]
+name = "latch_bank"
+top = "latch_bank_top"
+sources = ["rtl/latch_bank_top.v", "rtl/cfg_latch_bank.v", "rtl/cells_behav.v"]
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst_n"
+active_low = true
+
+[clock_gates]
+cfg_lgcp_beh = { clock = "CLK", enable = ["GATE"], gated = "GCLK" }

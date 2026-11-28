@@ -190,8 +190,16 @@ def coarsen(mod: Module) -> int:
             cell(name, "$adff", {"CLK": k["C"], "ARST": k["R"], "D": k["D"], "Q": k["Q"]},
                  {"WIDTH": "1", "CLK_POLARITY": "1" if clk == "P" else "0",
                   "ARST_POLARITY": "1" if rst == "P" else "0", "ARST_VALUE": val})
+        elif t in ("$_DLATCH_P_", "$_DLATCH_N_"):
+            cell(name, "$dlatch", {"EN": k["E"], "D": k["D"], "Q": k["Q"]},
+                 {"WIDTH": "1", "EN_POLARITY": "1" if t[-2] == "P" else "0"})
+        elif re.fullmatch(r"\$_DLATCH_[PN][PN][01]_", t):
+            en, rst, val = t[9], t[10], t[11]
+            cell(name, "$adlatch", {"EN": k["E"], "ARST": k["R"], "D": k["D"], "Q": k["Q"]},
+                 {"WIDTH": "1", "EN_POLARITY": "1" if en == "P" else "0",
+                  "ARST_POLARITY": "1" if rst == "P" else "0", "ARST_VALUE": val})
         else:
-            new[name] = c  # left for the IR to reject (latches, set/reset flops, ...)
+            new[name] = c  # left for the IR to reject (set/reset flops, ...)
             done -= 1
     mod.cells = new
     return done

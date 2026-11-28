@@ -1,0 +1,29 @@
+# Metronome v2 (branch tt-gds/v2-stock-20261115, commit 5b628ee: "r4b RTL, stock flow") against the
+# LibreLane netlist of that Tiny Tapeout GDS run (06-yosys-synthesis), on IHP sg13cmos5l cells.
+# The RTL is exported from git into ../../.work/met2/src (see README.md); the SRAM macros are
+# blackboxes on both sides; the RTL uses the behavioural latch/clock-gate cells, the netlist the
+# library ones (sg13cmos5l_dlhrq_1 from its Liberty `latch` group, sg13cmos5l_lgcp_1 declared).
+[design]
+name = "metronome_v2"
+top = "tt_um_brentius_metronome"
+sources = ["../../.work/met2/src/*.v"]
+defines = { USE_IHP_SRAM = "" }
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst_n"
+active_low = true
+
+[blackboxes]
+modules = ["RM_IHPSG13_1P_256x64_c2_bm_bist", "RM_IHPSG13_1P_512x32_c2_bm_bist"]
+
+[clock_gates]
+cfg_lgcp_beh = { clock = "CLK", enable = ["GATE"], gated = "GCLK" }
+sg13cmos5l_lgcp_1 = { clock = "CLK", enable = ["GATE"], gated = "GCLK" }
+
+[netlist]
+sources = ["../../../jane street comp/data/raw/tt_gds_action_v2_stock_20261115/GDS_logs/runs/wokwi/06-yosys-synthesis/tt_um_brentius_metronome.nl.v",
+           "../../.work/met2/src/md2_sram_bb.v"]
+liberty = ["../../../jane street comp/build/pdk/sg13cmos5l_stdcell_typ_1p20V_25C.lib"]

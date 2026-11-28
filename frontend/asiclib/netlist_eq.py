@@ -63,6 +63,16 @@ def _names(net: Netlist) -> dict[int, list[tuple[str, int]]]:
     return out
 
 
+def _name_forms(name: str, idx: int):
+    """(name, bit) and the forms a netlist writer gives a bit of it: a 1-bit net
+    `grp[3][0]` is bit 0 of `grp[3]` (and of `grp`'s element 3, which the RTL
+    names `grp[3]` when the array became registers)."""
+    yield name, idx
+    m = re.fullmatch(r"(.*)\[(\d+)\]", name)
+    if m and idx == 0:
+        yield from _name_forms(m.group(1), int(m.group(2)))
+
+
 def match_flops(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist,
                 design: Design | None = None, workdir=None) -> list[FlopMatch]:
     rtl_names = _names(rtl_net)
@@ -88,8 +98,11 @@ def match_flops(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist,
         while queue and found is None:
             bit, inv = queue.pop(0)
             for name, idx in gnames.get(bit, []):
-                if (name, idx) in where:
-                    found = (where[(name, idx)], inv, f"{name}[{idx}]")
+                for key in _name_forms(name, idx):
+                    if key in where:
+                        found = (where[key], inv, f"{name}[{idx}]")
+                        break
+                if found:
                     break
             for y, neg in fanout.get(bit, []):
                 if y not in seen:
@@ -105,17 +118,28 @@ def match_flops(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist,
             v, seen = missing[0]
             raise ASIClibError(f"netlist flop {v.cell} ({v.name}) matches no RTL register bit by name "
                                f"(names seen: {seen})")
-        out += _match_by_trace(rtl, gate, [v for v, _ in missing], out, design, workdir)
+        # the register's name is often on the flop instance only (`u.r[3]$_DFF_P_`)
+        hints = {}
+        for v, _ in missing:
+            m = re.match(r"(?:\$flatten\\)?(.+?)\$_[A-Z]+_[A-Z0-9]*_", v.cell)
+            if m:
+                for key in _name_forms(m.group(1), 0):
+                    if key in where:
+                        hints[v.name] = where[key]
+                        break
+        out += _match_by_trace(rtl, gate, [v for v, _ in missing], out, design, workdir, hints)
     order = {v.name: k for k, v in enumerate(gate.states)}
     return sorted(out, key=lambda m: order[m.field])  # `State` field order, for the ext lemmas
 
 
 def _match_by_trace(rtl: Model, gate: Model, flops, named: list[FlopMatch], design: Design,
-                    workdir) -> list[FlopMatch]:
+                    workdir, hints: dict | None = None) -> list[FlopMatch]:
     """Flops whose true value has no name (synthesis stored it inverted and
     dropped the inverter): match each to the RTL bit, or its complement, with
-    the same value on every cycle of a random run with resets. This only
-    proposes the map; the proof checks it."""
+    the same value on every cycle of a random run with resets. A flop whose
+    instance names its register (`hints`) is checked against that bit only,
+    which settles its polarity. This only proposes the map; the proof checks it."""
+    hints = hints or {}
     from asiclib import difftest
     with tempfile.TemporaryDirectory(prefix="asiclib-sig-") as tmp:
         work = Path(workdir).resolve() / "signatures" if workdir else Path(tmp)
@@ -135,6 +159,14 @@ def _match_by_trace(rtl: Model, gate: Model, flops, named: list[FlopMatch], desi
         mine = "".join(row[v.name] for row in gt[skip:])
         flip = mine.translate(str.maketrans("01", "10"))
         cands = [(r, False) for r in sig.get(mine, [])] + [(r, True) for r in sig.get(flip, [])]
+        if v.name in hints:
+            hinted = [c for c in cands if c[0] == hints[v.name]]
+            if not hinted:
+                reg, bit = hints[v.name]
+                raise ASIClibError(f"netlist flop {v.cell} ({v.name}) is named after RTL register "
+                                   f"{reg} bit {bit}, but its values over {SIG_CYCLES} random cycles "
+                                   f"are neither that bit's nor its complement's")
+            cands = hinted
         if not cands:
             raise ASIClibError(f"netlist flop {v.cell} ({v.name}) matches no RTL register bit by name, "
                                f"nor by its values over {SIG_CYCLES} random cycles")
@@ -165,7 +197,8 @@ def init_matches(rtl: Model, gate: Model, matches: list[FlopMatch]) -> bool:
 
 
 def build_pair(design: Design, name: str | None = None, workdir=None):
-    rtl_net = elaborate(replace(design, cuts=[]), workdir)
+    # memory read registers stay flip-flops, as in a netlist whose ROMs became logic
+    rtl_net = elaborate(replace(design, cuts=[]), workdir, read_dff=False)
     rtl = build(rtl_net, design, name)
     gate_net = elaborate_netlist(design, workdir)
     gate = build(gate_net, design, rtl.name)

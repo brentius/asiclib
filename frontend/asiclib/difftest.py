@@ -67,6 +67,41 @@ def stimulus(model: Model, cycles: int, seed: int, reset: str | None = None,
     return rows
 
 
+def read_stimulus(model: Model, path: str | Path) -> list[list[int]]:
+    """Input vectors from a file: a header line naming input ports (RTL names),
+    then one line per cycle with an integer per named port (decimal, or 0x/0b
+    prefixed; negative values wrap to the port width). Ports not named are
+    held at 0; blank lines and lines starting with `#` are skipped."""
+    lines = [l.split("#", 1)[0].strip() for l in Path(path).read_text(encoding="utf-8").splitlines()]
+    lines = [l for l in lines if l]
+    if not lines:
+        raise ASIClibError(f"{path}: empty stimulus")
+    by_name = {s.origin: k for k, s in enumerate(model.inputs)}
+    header = lines[0].split()
+    for name in header:
+        if name not in by_name:
+            raise ASIClibError(f"{path}: {name} is not an input of {model.top} "
+                               f"(inputs: {', '.join(by_name) or 'none'})")
+    cols = [by_name[n] for n in header]
+    rows = []
+    for ln, line in enumerate(lines[1:], 2):
+        toks = line.split()
+        if len(toks) != len(cols):
+            raise ASIClibError(f"{path}: line {ln} has {len(toks)} values, expected {len(cols)}")
+        row = [0] * len(model.inputs)
+        for k, t in zip(cols, toks):
+            row[k] = int(t, 0) % (1 << model.inputs[k].width) if model.inputs[k].width else 0
+        rows.append(row)
+    return rows
+
+
+def write_trace(model: Model, rows: list[list[str]], path: str | Path) -> None:
+    """The model's outputs per cycle: a header of RTL output names, then bit strings (MSB first)."""
+    names = [s.origin for s, _ in model.outputs]
+    Path(path).write_text(" ".join(names) + "\n" + "".join(" ".join(r) + "\n" for r in rows),
+                          encoding="utf-8")
+
+
 def _lean_main(model: Model, namespace: str) -> str:
     fields = ", ".join(f"{s.name} := BitVec.ofNat {s.width} (v.getD {k} 0)"
                        for k, s in enumerate(model.inputs))
@@ -92,13 +127,13 @@ def main : IO Unit := do
 """
 
 
-def run_lean(model: Model, rows: list[list[int]], work: Path) -> list[list[str]]:
+def run_lean(model: Model, rows: list[list[int]], work: Path, timeout: float = 900) -> list[list[str]]:
     lake = tools.require("lake")
     ns = f"DiffTest.{model.name}"
     src = work / "DiffTest.lean"
     src.write_text(emit_lean.emit(model, ns) + _lean_main(model, ns), encoding="utf-8")
     text = "".join("c " + " ".join(map(str, row)) + "\n" for row in rows)
-    result = tools.run([lake, "env", "lean", "--run", src], REPO, input=text)
+    result = tools.run([lake, "env", "lean", "--run", src], REPO, input=text, timeout=timeout)
     if result.returncode != 0:
         raise ASIClibError(f"the Lean model failed to run:\n{result.stdout.strip()[-3000:]}")
     return [l.split()[1:] for l in result.stdout.splitlines() if l.startswith("@out")]
@@ -132,23 +167,52 @@ def testbench(model: Model, rows: list[list[int]], top: str) -> str:
     return "\n".join(lines)
 
 
-def run_verilog(design: Design, model: Model, rows: list[list[int]], work: Path) -> list[list[str]]:
+def run_verilog(design: Design, model: Model, rows: list[list[int]], work: Path,
+                timeout: float = 900) -> list[list[str]]:
     iverilog, vvp = tools.require("iverilog"), tools.require("vvp")
     for s in model.inputs + [s for s, _ in model.outputs]:
         if "." in s.origin:
             raise ASIClibError(f"difftest does not support blackboxes ({s.origin})")
     tb = work / "asiclib_tb.v"
     tb.write_text(testbench(model, rows, design.top), encoding="utf-8")
-    flags = [f"-I{d}" for d in design.include_dirs]
+    flags = [f"-I{tools.spaceless(d)}" for d in design.include_dirs]
+    # Yosys also searches the including file's directory; iverilog needs it spelled out
+    flags += [f"-I{tools.spaceless(d)}" for d in dict.fromkeys(Path(s).parent for s in design.sources)]
     flags += [f"-D{k}={v}" if v != "" else f"-D{k}" for k, v in design.defines.items()]
     out = work / "tb.vvp"
-    result = tools.run([iverilog, "-g2012", "-o", out, *flags, tb, *design.sources], work)
+    result = tools.run([iverilog, "-g2012", "-o", out, *flags, tb,
+                        *[tools.spaceless(s) for s in design.sources]], work)
     if result.returncode != 0:
         raise ASIClibError(f"iverilog failed:\n{result.stdout.strip()[-3000:]}")
-    result = tools.run([vvp, "-n", out], work)
+    result = tools.run([vvp, "-n", out], work, timeout=timeout)
     if result.returncode != 0:
         raise ASIClibError(f"vvp failed:\n{result.stdout.strip()[-3000:]}")
     return [l.split()[1:] for l in result.stdout.splitlines() if l.startswith("@out")]
+
+
+def zero_init_rtl(design: Design, work: Path) -> Design:
+    """The design as Yosys elaborates it, with every register, memory and `x`
+    constant set to 0 (the model's power-on state and x-choice), written back
+    as Verilog for iverilog. Separates power-on `x` effects (a register with no
+    reset that reaches the outputs) from real model mismatches."""
+    from dataclasses import replace
+    from asiclib.yosys import _bare, _q
+    if design.clock_gates or design.blackboxes:
+        raise ASIClibError("--zero-init needs a design with no clock gates or blackboxes "
+                           "(use its simulation view)")
+    flags = " ".join([f"-I{_bare(d)}" for d in design.include_dirs] +
+                     [f"-D{k}={v}" if v != "" else f"-D{k}" for k, v in design.defines.items()])
+    if not design.synthesis:
+        flags = ("-nosynthesis " + flags).strip()
+    out = work / "rtl_zero_init.v"
+    lines = [f"read_verilog -sv {flags} {_q(s)}".replace("  ", " ") for s in design.sources]
+    lines += [f"hierarchy -check -top {design.top}", "proc", "memory -nomap", "flatten -noscopeinfo",
+              "setundef -zero -init -params", f"write_verilog -noattr {_q(out)}"]
+    (work / "zero_init.ys").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    result = tools.run([tools.require("yosys"), "-q", "-s", work / "zero_init.ys"], work)
+    if result.returncode != 0 or not out.is_file():
+        raise ASIClibError(f"Yosys failed writing the zero-initialised RTL:\n{result.stdout.strip()[-3000:]}")
+    return replace(design, sources=[out], include_dirs=[], defines={})
 
 
 def compare(model: Model, lean: list[list[str]], rtl: list[list[str]], cycles: int) -> Result:
@@ -263,13 +327,26 @@ def difftest_any(design: Design, model: Model, netlist_json: Path, cycles: int =
 
 
 def difftest(design: Design, model: Model, cycles: int = 500, seed: int = 1,
-             workdir: str | Path | None = None, reset_cycles: int = 2) -> Result:
-    rows = stimulus(model, cycles, seed, design.reset, design.reset_active_low, reset_cycles)
+             workdir: str | Path | None = None, reset_cycles: int = 2,
+             rows: list[list[int]] | None = None, trace_out: str | Path | None = None,
+             timeout: float = 900, zero_init: bool = False,
+             rtl_trace_out: str | Path | None = None) -> Result:
+    """`rows` (e.g. from `read_stimulus`) replaces the random stimulus;
+    `trace_out` keeps the model's output trace (see `write_trace`), and
+    `rtl_trace_out` iverilog's; `zero_init` simulates `zero_init_rtl`."""
+    if rows is None:
+        rows = stimulus(model, cycles, seed, design.reset, design.reset_active_low, reset_cycles)
+    cycles = len(rows)
     with tempfile.TemporaryDirectory(prefix="asiclib-diff-") as tmp:
         work = Path(workdir).resolve() if workdir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
-        lean = run_lean(model, rows, work)
-        rtl = run_verilog(design, model, rows, work)
+        lean = run_lean(model, rows, work, timeout)
+        if trace_out:
+            write_trace(model, lean, trace_out)
+        ref = zero_init_rtl(design, work) if zero_init else design
+        rtl = run_verilog(ref, model, rows, work, timeout)
+        if rtl_trace_out:
+            write_trace(model, rtl, rtl_trace_out)
     return compare(model, lean, rtl, cycles)
 
 

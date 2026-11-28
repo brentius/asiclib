@@ -201,7 +201,7 @@ def test_mutant_is_caught(tmp_path):
 @needs_tools
 @pytest.mark.parametrize("text, message", [
     ("module t(input en, input d, output reg q); always @* if (en) q = d; endmodule",
-     r"\$dlatch is not modelled"),
+     r"latch whose enable is not a declared clock gate"),
     ("module t(input c1, input c2, input d, output reg q, output reg r);"
      " always @(posedge c1) q <= d; always @(posedge c2) r <= d; endmodule", "clock"),
     ("module t(input a, output y); wire w; assign w = ~(w & a); assign y = w; endmodule",

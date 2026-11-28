@@ -90,6 +90,7 @@ class ModuleReport:
     async_resets: list[tuple]
     instances: dict[str, str]
     issues: list[str] = field(default_factory=list)
+    gated_latches: Counter = field(default_factory=Counter)
 
 
 def _module_report(netlist: Netlist, module: Module, gates: dict | None = None) -> ModuleReport:
@@ -106,6 +107,7 @@ def _module_report(netlist: Netlist, module: Module, gates: dict | None = None) 
     memories = []
     instances = {}
     issues = []
+    gated_latches: Counter = Counter()
     for cell in module.cells.values():
         kind = "instance" if cell.type in netlist.modules else classify(cell.type)
         if kind == "register":
@@ -126,6 +128,11 @@ def _module_report(netlist: Netlist, module: Module, gates: dict | None = None) 
             instances[cell.name] = cell.type
             if target is None:
                 issues.append(f"instance {cell.name} of undefined module {cell.type}")
+        elif (kind == "later" and cell.type in ("$dlatch", "$adlatch")
+              and cell.connections.get("EN") in root and cell.param("EN_POLARITY")):
+            gated_latches[cell.type] += 1   # a latch on a gated clock: a register (M6)
+            registers += 1
+            register_bits += len(cell.connections.get("Q", ()))
         elif kind == "later":
             issues.append(f"{cell.type}: {LATER[cell.type]}")
         elif kind == "unknown":
@@ -135,7 +142,7 @@ def _module_report(netlist: Netlist, module: Module, gates: dict | None = None) 
     widths = lambda d: {p.name: p.width for p in module.ports.values() if p.direction == d}
     return ModuleReport(module.name, widths("input"), widths("output"), widths("inout"), cells,
                         register_bits, registers, memories, clocks, resets, instances,
-                        sorted(set(issues)))
+                        sorted(set(issues)), gated_latches)
 
 
 @dataclass
@@ -152,7 +159,11 @@ class Inventory:
         out: dict[str, Counter] = {}
         for report in self.modules:
             for kind, count in report.cells.items():
-                out.setdefault(classify(kind), Counter())[kind] += count
+                gated = report.gated_latches.get(kind, 0)
+                if gated:
+                    out.setdefault("register", Counter())[f"{kind} (gated clock)"] += gated
+                if count > gated:
+                    out.setdefault(classify(kind), Counter())[kind] += count - gated
         return out
 
     def to_json(self) -> dict:

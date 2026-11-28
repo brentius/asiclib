@@ -1,0 +1,18 @@
+# Metronome v4.0 (github.com/brentius/metronome, branch metronome-v4.0; the checkout in
+# `projects/jane street comp`): the simulation view, with behavioural SRAMs and the
+# behavioural latch / clock-gate cells (USE_IHP_CELLS and USE_IHP_SRAM undefined).
+[design]
+name = "metronome"
+top = "tt_um_brentius_metronome"
+sources = ["../../../jane street comp/src/*.v"]
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst_n"
+active_low = true
+
+# the configuration bank's integrated clock gate (sg13cmos5l_lgcp_1's behavioural model)
+[clock_gates]
+cfg_lgcp_beh = { clock = "CLK", enable = ["GATE"], gated = "GCLK" }

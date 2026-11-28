@@ -46,8 +46,8 @@ RTL ──Yosys (fixed recipe, hashed)──▶ netlist JSON ──emitter──
 | **M3** | Cuts (`keep_hierarchy`), generated wiring, and a proof that `composed_eq_flat` | **done** |
 | **M4** | Invariant certificates (PDR → Lean), plus contracts between cuts | **done** |
 | **M5** | Tier-0 equivalence: gate-level netlists with Liberty-derived cells, RTL ≡ netlist | **done** |
-| **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | in progress: clock gates done |
-| **M7** | Validation: an unrelated small design end to end; Metronome as a client (its RTL ≡ LibreLane netlist, its scenarios re-proved on the generated model) | in progress: ns_mu v3 core generated, difftested, synthesis ≡ simulation proved ([clients/ns_mu](../clients/ns_mu/README.md)) |
+| **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | in progress: clock gates, latches on gated clocks |
+| **M7** | Validation: an unrelated small design end to end; Metronome as a client (its RTL ≡ LibreLane netlist, its scenarios re-proved on the generated model) | in progress: ns_mu v3 core: synthesis ≡ simulation proved; real-data difftest found a silent Yosys front-end bug in its RTL, and with a one-line workaround the model matches the bit-exact reference ([clients/ns_mu](../clients/ns_mu/README.md)); Metronome v4.0 modelled (latches) and difftested; RTL ≡ netlist open for both ([clients/metronome](../clients/metronome/README.md)) |
 
 ## Cuts (M3)
 
@@ -200,8 +200,46 @@ form into a statement from the netlist's own power-on state.
   normalised away; memories match by name, shape and contents. The proof is
   the generic M3/M5 one (`a_eq_b`).
 
-Latches in general, several clock domains and interface protocols are the
-rest of M6.
+## Latches on gated clocks (M6, part 2)
+
+A latch (`$dlatch`, `$adlatch`, or a Liberty `latch` group such as IHP's
+`sg13cmos5l_dlhrq_1`) whose enable is a declared clock gate's output is
+transparent only in the high phase after a rising edge on which the gate's
+enable was high, and closes on the falling edge. At cycle level it is a
+register: `next = en ? D' : q`, where `D'` is `D` just after the edge. `D`, and
+an async clear, must come straight from flip-flops (through inverters and
+buffers at most), so `D'` is their next value; the clear acts on the value read
+in the cycle, like an `$adff`'s. Anything else is rejected: a latch on an
+ordinary signal, a latch fed by logic or by an input, a latch transparent while
+its gate is low. This is Metronome's configuration bank (`examples/latch_bank`,
+difftested against iverilog running the behavioural latch and gate), and it
+makes all of Metronome v4.0 modelable: 2,112 latches on 284 gates, 3,513 state
+bits, difftest AGREE.
+
+## The Yosys front end is in the trusted base (found in M7)
+
+ns_mu's datapath difftest on real data found that Yosys's `read_verilog -sv`
+**silently drops** writes to unpacked-array elements made through an output
+port connected to a concatenation of them (`.q({x1[n], y1[n]})`). iverilog
+drives them, Yosys leaves the arrays unwritten (no warning), so the model, and
+any chip synthesised through that front end, differs from simulation.
+`elaborate` now fails closed on the trace it leaves (`opt_mem`'s "removing
+const-x lane": a memory never written and never initialised). `difftest
+--zero-init` simulates Yosys's elaboration, zero-initialised, in iverilog,
+which separates power-on `x` effects from such front-end differences.
+
+Latches on anything other than gated clocks, several clock domains and
+interface protocols are the rest of M6.
+
+## Netlists whose state is not RTL bits (open)
+
+`asiclib netlist` maps each netlist flop to an RTL register bit (by net name,
+by instance name, or by value trace). Two real flows break that: LibreLane
+(Metronome v2) pushes registers through ROM lookups, so a flop equals a
+function of RTL state (`grp[k] = DG_MAP[c_dst[k]]`; 45 of 3,157 flops); and the
+RTL recipe's `memory_dff` merges address registers into ROM read ports (now
+off for netlist comparison, `memory -nordff`). The general fix is a state map
+from RTL *expressions*, not only bits.
 
 ## Speed budget (to measure in M1)
 
@@ -221,11 +259,6 @@ the generated model, timed against the hand-written toy in `ASIClibTest`.
 Metronome is one clock domain with 1,401 register bits, three `$mem_v2` memories
 and about 6,500 combinational cells. All of that is inside the M1/M2 subset.
 
-The configuration latch bank is not: 2,112 `$adlatch` and 284 `$dlatch` cells,
-from the behavioural models of a latch and an integrated clock gate. M1 must
-either model latches or treat those two cells as blackboxes with a declared
-contract. The inventory already reports this when they are blackboxed:
-
-```text
-asiclib inventory metronome.toml        # with [blackboxes] modules = ["cfg_dlhrq_beh", "cfg_lgcp_beh"]
-```
+The configuration latch bank was not: 2,112 `$adlatch` cells behind 284
+behavioural clock gates. Since M6 part 2 they are registers on gated clocks
+(`clients/metronome/metronome.toml`: inventory ready, difftest AGREE).

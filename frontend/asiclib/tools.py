@@ -50,6 +50,20 @@ def require(tool: str) -> Path:
     return path
 
 
+def spaceless(path: str | Path) -> str:
+    """`path` with no spaces, for tools that split their arguments on spaces
+    (iverilog's `-I`): the Windows 8.3 short form when it has spaces."""
+    text = str(path)
+    if " " not in text or os.name != "nt":
+        return text
+    import ctypes
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetShortPathNameW(str(Path(text).resolve()), buf, len(buf))
+    if n == 0 or " " in buf.value:
+        raise ASIClibError(f"path {text!r} has spaces and no short form; iverilog cannot take it")
+    return buf.value
+
+
 def _env() -> dict[str, str]:
     env = dict(os.environ)
     extra = []
