@@ -351,6 +351,28 @@ def mk_record(ty: str, values: list[str]) -> str:
     return f"({ty}.mk " + " ".join(arg(v) for v in values) + ")"
 
 
+def probe_def(model: Model, name: str, ref: Ref, bit: int = 0,
+              state_ty: str = "State") -> tuple[list[str], list[str]]:
+    """`def name (s : state_ty) : BitVec 1` computing one bit of wire `ref` from
+    the state alone. Returns the lines and every definition name they introduce
+    (so a proof can unfold the whole cone). An input-dependent cone is rejected
+    by the caller, not here."""
+    node = model.node(ref.name)
+    if node.width == 0:
+        raise AssertionError(f"{name}: {ref.name} is not a value")
+    render = _Render(model)
+    cone = model.cone([ref.name])
+    prelude, body, access = render.emit_cone(cone, {ref.name}, name,
+                                             [f"(s : {state_ty})"], ["s"])
+    expr = access[ref.name]
+    if node.width != 1 or bit != 0:
+        expr = f"(BitVec.extractLsb' {bit} 1 {expr})"
+    lines = prelude + [f"/-- Bit {bit} of the RTL net `{ref.name}`, as a function of the state. -/",
+                       f"def {name} (s : {state_ty}) : BitVec 1 :="] + body + [f"  {expr}", ""]
+    defs = [l.split()[1] for l in prelude if l.startswith("def ")] + [name]
+    return lines, defs
+
+
 def derives_eq(model: Model) -> bool:
     """`State` derives `DecidableEq` and `Repr` (small, and every sub-state does)."""
     return (len(state_names(model)) <= DERIVE_ALL

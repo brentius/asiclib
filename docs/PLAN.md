@@ -161,6 +161,10 @@ writes `MNetlist.lean` and `MNetlistEq.lean`.
     leaving the true value nameless. Both models then run on the same random
     stimulus with resets, and the flop takes the RTL bit, or its complement,
     with the same values.
+  - *An RTL expression* when synthesis moved a register through combinational
+    logic: the flop holds an input-free RTL net, a function of RTL state. The
+    state map reads that net, rendered as a Lean `def` of `State` (see
+    "Netlists whose state is not RTL bits").
 
   Matching only proposes the state map; the proof checks it. A flop with no
   counterpart is an error.
@@ -231,15 +235,44 @@ which separates power-on `x` effects from such front-end differences.
 Latches on anything other than gated clocks, several clock domains and
 interface protocols are the rest of M6.
 
-## Netlists whose state is not RTL bits (open)
+## Netlists whose state is not RTL bits
 
 `asiclib netlist` maps each netlist flop to an RTL register bit (by net name,
-by instance name, or by value trace). Two real flows break that: LibreLane
-(Metronome v2) pushes registers through ROM lookups, so a flop equals a
-function of RTL state (`grp[k] = DG_MAP[c_dst[k]]`; 45 of 3,157 flops); and the
-RTL recipe's `memory_dff` merges address registers into ROM read ports (now
-off for netlist comparison, `memory -nordff`). The general fix is a state map
-from RTL *expressions*, not only bits.
+by instance name, or by value trace). Real flows also move registers through
+combinational logic: LibreLane (Metronome v2) retimed registers across ROM
+lookups, so a flop equals a *function* of RTL state (`grp[k] = DG_MAP[c_dst[k]]`
+is a wire in the RTL and a flop in the netlist; 45 of 3,157 flops). The state
+map is now from RTL *expressions*, not only bits.
+
+- **Finding the expression.** When no register bit matches, the names on the
+  flop's output net and its inverter/buffer chain (and its instance name, e.g.
+  `grp[3]$_DFF_P_`) are looked up against every named RTL net bit. The IR keeps
+  `Model.bit_refs` (netlist bit → state/input/wire bit) so a name reaches the
+  model value. A candidate is rejected unless its cone is input-free: `abs` is
+  a function of the RTL state, so an input in the cone would not be a state
+  map.
+- **The value trace decides.** The RTL net is printed from the same 400-cycle
+  random run as the register matching (`difftest.state_probe_trace` puts the
+  probe in the state-trace Lean file), and the flop takes it, or its
+  complement, when the bits agree after the reset. This only proposes the map.
+- **The proof.** `emit_lean.probe_def` renders the net's cone as a `def …
+  (s : State) : BitVec 1`, exactly as `next`/`out` render theirs;
+  `emit_map_equiv` emits it in the proof's namespace, `abs` reads it, and the
+  definition (and its chunks) join `model_reduce`'s unfold set. The step lemma
+  then needs `(net (RTL.next s i)) = (netlist.next (abs s) i).field`, closed by
+  `cone_eq` (`rfl`, or `cells_simp` and `bv_decide`) like any register cone.
+  Init: the probe's value on the RTL `init` is compared with the flop's, and
+  the emitted `init_eq` still checks it with `rfl`.
+- **Fail closed.** A matching name alone is not enough; the Lean step is the
+  authority. `frontend/tests/test_netlist_expr.py` proves a retimed ROM-lookup
+  flop end to end, shows a wrong function is rejected during matching, and
+  shows a match corrupted after the value trace is rejected by Lean.
+
+Still open: expressions that depend on inputs (a genuinely Mealy state map
+would need `abs s i`), clocks and edges other than the one modelled domain,
+and macros, which must remain blackboxes on both sides. The RTL recipe's
+`memory_dff` can still merge address registers into ROM read ports (off for
+netlist comparison with `memory -nordff`).
 
 ## Speed budget (to measure in M1)
 
