@@ -70,6 +70,13 @@ def run_checker(model: Model, work: Path, timeout: float = 600, engines=ENGINES)
         if "unsat" in lines:
             inv = next((l[len("INVAR:"):].strip() for l in lines if l.startswith("INVAR:")), None)
             if inv:
+                # some pono versions promote inputs to state and return an invariant over
+                # them; that is not a state invariant, so ask the next engine
+                try:
+                    to_lean(model, inv)
+                except Unsupported as exc:
+                    logs.append(f"[{engine}] invariant not usable: {exc}; trying the next engine")
+                    continue
                 return CheckerResult("proved", engine, inv, "\n".join(logs))
     return CheckerResult("unknown", "", None, "\n".join(logs))
 

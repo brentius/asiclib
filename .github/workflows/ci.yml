@@ -36,6 +36,9 @@ jobs:
           python-version: "3.12"
       - name: Install OSS CAD Suite
         uses: YosysHQ/setup-oss-cad-suite@v3
+        with:
+          # pinned: a new pono can return different invariants (see invariant.run_checker)
+          version: "2026-10-22"
       - name: Install elan
         # `set -o pipefail`: a failed download must fail this step, not the next one.
         run: |

@@ -120,6 +120,22 @@ def test_smt_translation():
     assert invariant.to_lean(m, "(not (= x #x3))") == "(!((s.x == (3#4))))"
 
 
+def test_invariant_over_inputs_falls_back(tmp_path, monkeypatch):
+    """An engine whose invariant mentions an input (pono promoted it to state) is not
+    a state invariant: the next engine is asked. No tools: pono is faked."""
+    m = ir.Model("T", "t", "", "", None, [], [], [ir.StateVar("x", 4, "x")], [], [])
+    answers = {"mbic3": "unsat\nINVAR: (= in__ack #b1)\n", "ic3bits": "unsat\nINVAR: (bvult x #b1010)\n"}
+    monkeypatch.setattr(invariant, "find_pono", lambda: "pono")
+    monkeypatch.setattr(invariant.btor, "emit", lambda model: "")
+    monkeypatch.setattr(invariant.tools, "run",
+                        lambda cmd, cwd, timeout=None: type("R", (), {"stdout": answers[cmd[2]]})())
+    res = invariant.run_checker(m, tmp_path)
+    assert res.status == "proved" and res.engine == "ic3bits", res.log
+    assert "in__ack" in res.log and "not usable" in res.log
+    answers["ic3bits"] = answers["mbic3"]
+    assert invariant.run_checker(m, tmp_path, timeout=5).status == "unknown"
+
+
 @needs_tools
 def test_contracts_between_cuts(tmp_path):
     from asiclib import cuts
