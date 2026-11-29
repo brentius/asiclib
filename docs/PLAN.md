@@ -46,7 +46,7 @@ RTL ──Yosys (fixed recipe, hashed)──▶ netlist JSON ──emitter──
 | **M3** | Cuts (`keep_hierarchy`), generated wiring, and a proof that `composed_eq_flat` | **done** |
 | **M4** | Invariant certificates (PDR → Lean), plus contracts between cuts | **done** |
 | **M5** | Tier-0 equivalence: gate-level netlists with Liberty-derived cells, RTL ≡ netlist | **done** |
-| **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | in progress: clock gates, latches on gated clocks, interface protocols (`valid_ready`, `req_ack`); open: multiple clocks, other latches |
+| **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | in progress: clock gates, latches on gated clocks, interface protocols (`valid_ready`, `req_ack`), multiple clock domains; open: other latches |
 | **M7** | Validation: an unrelated small design end to end; Metronome as a client (its RTL ≡ LibreLane netlist, its scenarios re-proved on the generated model) | in progress: ns_mu v3 core: synthesis ≡ simulation proved; real-data difftest found a silent Yosys front-end bug in its RTL, and with a one-line workaround the model matches the bit-exact reference ([clients/ns_mu](../clients/ns_mu/README.md)); Metronome v4.0 modelled (latches) and difftested; RTL ≡ netlist open for both ([clients/metronome](../clients/metronome/README.md)) |
 
 ## Cuts (M3)
@@ -255,8 +255,42 @@ const-x lane": a memory never written and never initialised). `difftest
 --zero-init` simulates Yosys's elaboration, zero-initialised, in iverilog,
 which separates power-on `x` effects from such front-end differences.
 
-Latches on anything other than gated clocks, several clock domains and
-interface protocols are the rest of M6.
+## Multiple clock domains (M6, part 4)
+
+`[clock] ports = ["clk_a", "clk_b"]` declares independent clocks (`[clock] port`
+still works for one, and a single clock is inferred as before). Every flip-flop
+and memory port must resolve, directly or through a declared clock gate or its
+latch, to a declared clock; the builder fails closed naming the offending cell
+otherwise.
+
+- **One step, any subset.** A model step is one instant at which any subset of
+  the clocks rises. Each clock adds a free `Input` field `tick_<clk>`: a register
+  of that domain takes its next value when its tick is true and holds
+  otherwise. Combinational logic reads the pre-step state, and an asynchronous
+  reset still dominates the tick. Proofs therefore cover arbitrary
+  interleavings and frequency ratios, which is sound for safety. A single-clock
+  design emits exactly the old model (no tick input), so all existing generated
+  files are unchanged; `examples/rr_arbiter` and `examples/uart_tx` are byte
+  identical.
+- **No ratio assumption.** A property that only holds under a clock ratio is
+  REFUTED on the free ticks; the design (or a formal wrapper) can assume the
+  ratio on the tick inputs. A `[clock] related` convenience is left out of
+  scope.
+- **Downstream.** `prove`/IC3 sees the ticks as ordinary BTOR2 inputs.
+  `difftest` raises the selected clocks together and then lowers them each
+  step. `reset` keeps ticks free (so an asynchronous reset still proves its
+  registers constant, while a clock-only reset may not). Interfaces take an
+  optional `clock = "clk_b"` and put their history and live flag in that
+  domain. Netlist matching only pairs a netlist flop with an RTL bit of the same
+  domain; cuts carry the parent's ticks into each cut instance.
+- **Example and test.** `examples/two_clocks` is a counter pair with an
+  assertion in one domain; `asiclib check` passes inventory, model, difftest and
+  prove. `frontend/tests/test_multiclock.py` also proves a correct cross-domain
+  synchroniser invariant, refutes one that needs a fixed ratio, and rejects a
+  flop on an undeclared clock.
+
+Still open for latches in M6 are latches outside gated clocks, set/reset
+latches, and set/reset flops.
 
 ## Netlists whose state is not RTL bits
 
@@ -292,8 +326,8 @@ map is now from RTL *expressions*, not only bits.
   shows a match corrupted after the value trace is rejected by Lean.
 
 Still open: expressions that depend on inputs (a genuinely Mealy state map
-would need `abs s i`), clocks and edges other than the one modelled domain,
-and macros, which must remain blackboxes on both sides. The RTL recipe's
+would need `abs s i`), clock edges other than rising edges, and macros, which
+must remain blackboxes on both sides. The RTL recipe's
 `memory_dff` can still merge address registers into ROM read ports (off for
 netlist comparison with `memory -nordff`).
 

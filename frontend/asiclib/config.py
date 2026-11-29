@@ -10,7 +10,8 @@ include_dirs = ["rtl"]
 defines = { WIDTH = "8" }
 
 [clock]
-port = "clk"                    # optional; inferred when there is exactly one
+port = "clk"                    # one clock: optional, inferred when there is exactly one
+# ports = ["clk_a", "clk_b"]    # several independent clock domains
 
 [reset]
 port = "rst_n"                  # optional
@@ -66,6 +67,7 @@ class Design:
     include_dirs: list[Path] = field(default_factory=list)
     defines: dict[str, str] = field(default_factory=dict)
     clock: str | None = None
+    clock_ports: list[str] = field(default_factory=list)  # every declared clock domain, in order
     reset: str | None = None
     reset_active_low: bool = True
     cuts: list[str] = field(default_factory=list)
@@ -109,6 +111,7 @@ def load(path: str | Path) -> Design:
     unknown = set(data) - known
     if unknown:
         raise ASIClibError(f"{path}: unknown sections {sorted(unknown)}")
+    clock_ports = _clocks(path, data.get("clock", {}))
     return Design(
         name=design.get("name", design["top"]),
         top=design["top"],
@@ -116,7 +119,8 @@ def load(path: str | Path) -> Design:
         root=root,
         include_dirs=[root / d for d in design.get("include_dirs", [])],
         defines={str(k): str(v) for k, v in design.get("defines", {}).items()},
-        clock=data.get("clock", {}).get("port"),
+        clock=clock_ports[0] if clock_ports else None,
+        clock_ports=clock_ports,
         reset=data.get("reset", {}).get("port"),
         reset_active_low=bool(data.get("reset", {}).get("active_low", True)),
         cuts=list(data.get("cuts", {}).get("modules", [])),
@@ -148,6 +152,30 @@ def _check(path: Path, root: Path, raw: dict) -> dict:
     out = dict(raw)
     out["equiv"] = [root / e for e in raw.get("equiv", [])]
     return out
+
+
+def _clocks(path: Path, raw: dict) -> list[str]:
+    """The declared clock domains: `port` for one, `ports` for several."""
+    if not isinstance(raw, dict):
+        raise ASIClibError(f"{path}: [clock] must be a table")
+    unknown = set(raw) - {"port", "ports"}
+    if unknown:
+        raise ASIClibError(f"{path}: [clock] unknown keys {sorted(unknown)}")
+    if "port" in raw and "ports" in raw:
+        raise ASIClibError(f"{path}: [clock] has both `port` and `ports`; use `ports` for several")
+    if "ports" in raw:
+        ports = raw["ports"]
+        if not isinstance(ports, list) or not ports or not all(isinstance(p, str) for p in ports):
+            raise ASIClibError(f"{path}: [clock] ports must be a non-empty list of port names")
+        if len(set(ports)) != len(ports):
+            raise ASIClibError(f"{path}: [clock] ports has a duplicate")
+        return list(ports)
+    if "port" in raw:
+        port = raw["port"]
+        if not isinstance(port, str) or not port:
+            raise ASIClibError(f"{path}: [clock] port must be a port name")
+        return [port]
+    return []
 
 
 def _clock_gates(path: Path, raw: dict) -> dict[str, dict]:

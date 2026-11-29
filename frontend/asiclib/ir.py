@@ -17,6 +17,12 @@ Cycle-level semantics (recorded in `Model.assumptions`):
   register reads as its reset value, and the next edge keeps that value
   (Yosys's `async2sync` transform);
 * registers without an `init` attribute start at 0.
+
+With several declared clock domains (M6), one step is one instant at which any
+subset of the clocks has a rising edge. Each clock gets a free 1-bit input
+`tick_<clk>`: a register of that domain takes its next value when the tick is
+true and holds otherwise. A single-clock design keeps exactly the old model,
+with no tick input.
 """
 
 from __future__ import annotations
@@ -66,6 +72,7 @@ class StateVar(Signal):
     next: str | None = None  # node name computing the next value
     cell: str = ""           # the netlist cell (read-port registers: `<memory cell>#rd<k>`)
     q_bits: tuple = ()       # the register's output net bits (for netlist matching)
+    clock: str | None = None  # clock domain name, in a multi-clock model
 
 
 @dataclass
@@ -78,6 +85,7 @@ class Memory:
     init: list[int]
     next: str | None = None
     cell: str = ""
+    write_clocks: list[str] = field(default_factory=list)  # one per write port, multi-clock models
 
 
 @dataclass
@@ -140,6 +148,8 @@ class Model:
     blackboxes: dict[str, list[str]] = field(default_factory=dict)  # kind -> instance order
     instances: list[Instance] = field(default_factory=list)
     checks: list[Check] = field(default_factory=list)
+    clocks: list[str] = field(default_factory=list)       # clock domain names, in order
+    tick_fields: dict[str, str] = field(default_factory=dict)  # domain -> `Input` field (multi-clock)
     # netlist bit -> (space, name, bit) of the signal carrying it. Netlist
     # equivalence uses it to find the model value behind a named RTL net bit
     # (a wire may be an arbitrary combinational function of state).
@@ -272,12 +282,14 @@ def _bits_value(text: str, what: str, xsites: list[str]) -> int:
 
 class _Builder:
     def __init__(self, netlist: Netlist, design: Design | None, name: str,
-                 module: str | None = None, cache: dict | None = None):
+                 module: str | None = None, cache: dict | None = None,
+                 multiclock: bool = False):
         self.net = netlist
         self.mod: Module = netlist.modules[module] if module else netlist.top_module
         self.is_top = module is None or module == netlist.top
         self.design = design
         self.name = name
+        self.multiclock = multiclock
         # cut models built so far, by module; shared by the whole hierarchy
         self.cache: dict[str, Model] = cache if cache is not None else {}
         self.instances: list[Instance] = []
@@ -294,6 +306,7 @@ class _Builder:
         self.outputs: list[tuple[Signal, Bus]] = []
         self.states: list[StateVar] = []
         self.memories: list[Memory] = []
+        self.tick_fields: dict[str, str] = {}
         self.xsites: list[str] = []
         self.assumptions: list[str] = []
         self.wire_count = 0
@@ -387,37 +400,77 @@ class _Builder:
         names = self._by_bits().get(tuple(bits))
         return None if not names or names[0].startswith("$") else names[0]
 
-    def clock(self) -> int | None:
-        """The one clock net: from the design, or the unique net on every clock pin."""
-        found = set()
+    def _clocked_roots(self) -> dict[int, str]:
+        """Root clock bit -> a description of one clocked element using it."""
+        found: dict[int, str] = {}
+
+        def add(bit, what: str) -> None:
+            if isinstance(bit, str):
+                raise Unsupported(f"{what}: clock pin is a constant")
+            found.setdefault(self.root_clock(bit), what)
+
         for c in self.mod.cells.values():
             if c.type in ("$dff", "$adff"):
-                found.add(self.root_clock(c.connections["CLK"][0]))
+                add(c.connections["CLK"][0], _where(c))
             elif c.type in self.cuts:
                 sub = self.cuts[c.type]
-                if sub.clock is not None:
-                    bits = c.connections.get(sub.clock, ())
-                    if len(bits) != 1 or isinstance(bits[0], str):
-                        raise Unsupported(f"instance {c.name}: clock pin {sub.clock} is not driven by a net")
-                    found.add(bits[0])
+                for name in sub.clocks or ([sub.clock] if sub.clock else []):
+                    bits = c.connections.get(name, ())
+                    if len(bits) != 1:
+                        raise Unsupported(f"instance {c.name}: clock pin {name} is not driven by one net")
+                    add(bits[0], _where(c))
             elif c.type == "$mem_v2":
                 for port, enable in (("WR_CLK", "WR_CLK_ENABLE"), ("RD_CLK", "RD_CLK_ENABLE")):
                     for j, bit in enumerate(c.connections[port]):
                         if (c.param(enable) >> j) & 1:
-                            found.add(bit)
-        if self.design and self.design.clock and self.is_top:
-            port = self.mod.ports.get(self.design.clock)
-            if port is None or port.width != 1:
-                raise ASIClibError(f"clock {self.design.clock!r} is not a 1-bit port of {self.mod.name}")
-            want = port.bits[0]
-            if found - {want}:
-                raise Unsupported(f"registers clocked by nets other than {self.design.clock!r}: "
-                                  f"{sorted(self.netname(b) for b in found - {want})}")
-            return want
+                            add(bit, _where(c))
+        for gbit, (root, _, gname) in self.gates.items():
+            add(root, f"clock gate {gname}")
+        return found
+
+    def resolve_clocks(self) -> list[tuple[str, int]]:
+        """The clock domains, in order, as `(name, net bit)`.
+
+        A single-clock design infers its one clock, as before. Several clocks
+        must be declared with `[clock] ports`: every clocked element's clock
+        (through a declared clock gate) must then be one of them. A cut module
+        is its own model, so it infers its clock ports."""
+        found = self._clocked_roots()
+        declared = list(self.design.clock_ports) if self.design and self.is_top else []
+        if declared:
+            out = []
+            for name in declared:
+                port = self.mod.ports.get(name)
+                if port is None or port.width != 1 or port.direction != "input":
+                    raise ASIClibError(f"clock {name!r} is not a 1-bit input port of {self.mod.name}")
+                out.append((name, port.bits[0]))
+            bits = {bit for _, bit in out}
+            for root, what in found.items():
+                if root not in bits:
+                    raise Unsupported(
+                        f"{what}: clocked by {self.netname(root)!r}, which is not a declared clock "
+                        f"({', '.join(declared)}); add it to [clock] ports")
+            return out
+        if self.multiclock and not self.is_top and len(found) > 1:
+            # a cut module with several clock ports: each must be a port
+            out = []
+            for bit in sorted(found, key=lambda b: self.netname(b)):
+                port = next((p for p in self.mod.ports.values()
+                             if p.direction == "input" and p.bits == (bit,)), None)
+                if port is None:
+                    raise Unsupported(f"{found[bit]}: clocked by {self.netname(bit)!r}, which is not "
+                                      f"an input port of cut module {self.mod.name}")
+                out.append((port.name, bit))
+            return out
         if len(found) > 1:
             raise Unsupported(f"{len(found)} clock nets ({sorted(self.netname(b) for b in found)}); "
-                              f"one clock domain is modelled")
-        return next(iter(found)) if found else None
+                              f"declare them with [clock] ports to model several clock domains")
+        if not found:
+            return []
+        bit = next(iter(found))
+        port = next((p for p in self.mod.ports.values()
+                     if p.direction == "input" and p.bits == (bit,)), None)
+        return [(port.name if port else self.netname(bit), bit)]
 
     def build(self):
         mod = self.mod
@@ -435,11 +488,14 @@ class _Builder:
                                       f"(only cut modules and declared blackboxes may remain)")
                 self.cuts[c.type] = self.cut_model(target)
         self.collect_gates()
-        clk_bit = self.clock()
-        self._clk_bit = clk_bit
+        clocks = self.resolve_clocks()
+        self.clocks = [name for name, _ in clocks]
+        self.domain_bits = {bit: name for name, bit in clocks}
+        self._clk_bit = clocks[0][1] if clocks else None
+        self.clock_bits = {bit for _, bit in clocks}
         for gbit, (root, _, gname) in self.gates.items():
-            if root != clk_bit:
-                raise Unsupported(f"clock gate {gname} is not on the clock")
+            if root not in self.domain_bits:
+                raise Unsupported(f"clock gate {gname} is not on a declared clock")
         self.clock_name = None
         polarity = set()  # every clocked element, registers and memory ports alike
         for c in mod.cells.values():
@@ -456,18 +512,29 @@ class _Builder:
             raise Unsupported("registers or memory ports on both clock edges; the model has one edge")
         self.edge = 0 if polarity == {0} else 1
         if polarity == {0}:
+            if self.multiclock:
+                raise Unsupported("multiple clock domains are modelled on rising edges only")
             self.assumptions.append("everything is negative-edge triggered; a step is one falling edge")
 
         # inputs
         for p in mod.ports.values():
             if p.direction != "input":
                 continue
-            if clk_bit is not None and p.bits == (clk_bit,):
-                self.clock_name = p.name
+            if len(p.bits) == 1 and p.bits[0] in self.clock_bits:
+                if self.clock_name is None:
+                    self.clock_name = p.name
                 continue
             sig = Signal(self.in_names.fresh(p.name), p.width, p.name)
             self.inputs.append(sig)
             self.drive(p.bits, Ref("i", sig.name), f"input {p.name}")
+        if self.multiclock and clocks:
+            for name, _ in clocks:
+                sig = Signal(self.in_names.fresh(f"tick_{name}"), 1, f"tick_{name}")
+                self.inputs.append(sig)
+                self.tick_fields[name] = sig.name
+            self.assumptions.append(
+                "one step is one instant at which any subset of the clocks rises; `tick_<clk>` is a free "
+                "input, a register of that domain takes its next value when it is true and holds otherwise")
 
         # blackbox instances: outputs become free inputs, inputs extra outputs.
         # All instances of one module share one wide field per pin (instance k
@@ -488,10 +555,11 @@ class _Builder:
                 d = insts[0].port_directions.get(port)
                 if len({len(c.connections.get(port, ())) for c in insts}) != 1:
                     raise Unsupported(f"blackbox {kind}.{port}: instances differ in width")
-                if (d == "input" and clk_bit is not None
-                        and any(clk_bit in c.connections[port] for c in insts)):
-                    if any(c.connections[port] != (clk_bit,) for c in insts):
-                        raise Unsupported(f"blackbox {kind}.{port} mixes the clock with data")
+                if (d == "input" and any(bit in self.clock_bits
+                                         for c in insts for bit in c.connections[port])):
+                    if any(len(c.connections[port]) != 1 or c.connections[port][0] not in self.clock_bits
+                           for c in insts):
+                        raise Unsupported(f"blackbox {kind}.{port} mixes a clock with data")
                     clocked_bbs.add(kind)
                     continue
                 bits = tuple(bit for c in insts for bit in c.connections[port])
@@ -522,12 +590,12 @@ class _Builder:
                 raise Unsupported(f"{_where(c)}: {c.type} is not modelled")
         for c in mod.cells.values():
             if c.type == "$mem_v2":
-                self.memory(c, clk_bit)
+                self.memory(c)
             elif c.type == "$mem":
                 raise Unsupported(f"{_where(c)}: run `memory_collect` (expected $mem_v2)")
         for c in mod.cells.values():
             if c.type in self.cuts:
-                self.instance(c, self.cuts[c.type], clk_bit)
+                self.instance(c, self.cuts[c.type])
 
         # combinational cells: claim outputs first, fill arguments after
         for c in mod.cells.values():
@@ -550,25 +618,27 @@ class _Builder:
             self.drive(y, Ref("w", name), _where(c))
             self.pending.append((name, c))
 
-        # the clock is not data
-        if clk_bit is not None:
-            for c in mod.cells.values():
-                if c.type in self.cuts:
-                    sub = self.cuts[c.type]
-                    for port, bits in c.connections.items():
-                        if clk_bit in bits and port != sub.clock and c.port_directions.get(port) == "input":
-                            raise Unsupported(f"the clock is used as data by instance {c.name} port {port}")
-                    continue
-                if not c.internal:
-                    continue  # blackbox and clock gate pins: handled above
+        # the clocks are not data
+        for c in mod.cells.values():
+            if c.type in self.cuts:
+                sub = self.cuts[c.type]
+                clock_ports = set(sub.clocks or ([sub.clock] if sub.clock else []))
                 for port, bits in c.connections.items():
-                    if clk_bit in bits and not (port == "CLK" or (c.type == "$mem_v2" and port in ("WR_CLK", "RD_CLK"))
-                                                or (c.type in CHECKS and port == "TRG")):
-                        if c.port_directions.get(port, "input") == "input":
-                            raise Unsupported(f"the clock is used as data by {_where(c)} port {port}")
-            for p in mod.ports.values():
-                if p.direction == "output" and clk_bit in p.bits:
-                    raise Unsupported(f"the clock drives output {p.name}")
+                    if self.clock_bits & set(bits) and port not in clock_ports \
+                            and c.port_directions.get(port) == "input":
+                        raise Unsupported(f"a clock is used as data by instance {c.name} port {port}")
+                continue
+            if not c.internal:
+                continue  # blackbox and clock gate pins: handled above
+            for port, bits in c.connections.items():
+                if self.clock_bits & set(bits) and not (
+                        port == "CLK" or (c.type == "$mem_v2" and port in ("WR_CLK", "RD_CLK"))
+                        or (c.type in CHECKS and port == "TRG")):
+                    if c.port_directions.get(port, "input") == "input":
+                        raise Unsupported(f"a clock is used as data by {_where(c)} port {port}")
+        for p in mod.ports.values():
+            if p.direction == "output" and self.clock_bits & set(p.bits):
+                raise Unsupported(f"a clock drives output {p.name}")
         for gbit, (_, _, gname) in self.gates.items():
             for p in mod.ports.values():
                 if p.direction == "output" and gbit in p.bits:
@@ -595,11 +665,15 @@ class _Builder:
             sig = Signal(self.out_names.fresh(name), len(bits), origin)
             self.outputs.append((sig, self.bus(bits, f"blackbox input {origin}")))
 
-        self.assumptions.insert(0, "one clock edge per step; inputs change only just after an edge")
+        self.assumptions.insert(0, ("one step is one instant at which any subset of the clocks rises; "
+                                     "inputs are read before the edges")
+                                if self.multiclock else
+                                "one clock edge per step; inputs change only just after an edge")
         model = Model(self.name, mod.name, self.net.digest, self.net.script, self.clock_name,
                       self.inputs, self.outputs, self.states, self.memories, self.order(),
                       self.xsites, self.assumptions, polarity == {0}, self.blackbox_order,
-                      self.instances, self.checks)
+                      self.instances, self.checks,
+                      clocks=self.clocks, tick_fields=dict(self.tick_fields))
         # Every net bit that resolves to a model signal, for netlist matching
         # (`$concat`/`$slice` aliases are followed).
         refs = {}
@@ -616,12 +690,20 @@ class _Builder:
         """`$check` (or the older `$assert`/`$assume`/`$cover`): a condition on the
         current cycle. A clocked check (`TRG` on the clock, at the model's edge)
         samples the values just before the edge: the same state and inputs."""
+        trigger_tick: Bus | None = None
         if c.type == "$check":
             flavor = str(c.parameters.get("FLAVOR", "assert"))
             if c.param("TRG_WIDTH") > 0:
                 trg = c.connections.get("TRG", ())
                 pol = str(c.parameters.get("TRG_POLARITY", "1"))
-                if (c.param("TRG_ENABLE") != 1 or len(trg) != 1 or trg[0] != self._clk_bit
+                if self.multiclock:
+                    root = self.root_clock(trg[0]) if len(trg) == 1 and not isinstance(trg[0], str) else None
+                    domain = self.domain_bits.get(root) if root is not None else None
+                    if (c.param("TRG_ENABLE") != 1 or domain is None or int(pol or "1") != 1):
+                        raise Unsupported(f"{_where(c)}: a check triggered other than by a declared "
+                                          f"clock's rising edge")
+                    trigger_tick = self.tick(domain)
+                elif (c.param("TRG_ENABLE") != 1 or len(trg) != 1 or trg[0] != self._clk_bit
                         or int(pol or "1") != self.edge):
                     raise Unsupported(f"{_where(c)}: a check triggered other than by the clock edge")
         else:
@@ -639,8 +721,13 @@ class _Builder:
         chk = Check(name, flavor, [], [], _where(c), internal)
         self.checks.append(chk)
 
-        def fill(c=c, chk=chk):
-            chk.en = self.bus(c.connections["EN"], _where(c) + " EN")
+        def fill(c=c, chk=chk, trigger_tick=trigger_tick):
+            en = self.bus(c.connections["EN"], _where(c) + " EN")
+            if trigger_tick is not None:
+                w = self.fresh_wire("ct")
+                self.node(w, 1, "and", [False, 1, en, trigger_tick], _where(c))
+                en = [Piece(1, Ref("w", w), 0)]
+            chk.en = en
             chk.a = self.bus(c.connections["A"], _where(c) + " A")
         self.deferred.append(fill)
 
@@ -655,7 +742,8 @@ class _Builder:
         while name in taken or name in LEAN_KEYWORDS:
             k += 1
             name = f"{model_name(base)}{k}"
-        sub = _Builder(self.net, self.design, name, target.name, self.cache).build()
+        sub = _Builder(self.net, self.design, name, target.name, self.cache,
+                       multiclock=self.multiclock).build()
         self.names.used.add(name)  # `let` names must not shadow the sub-namespace
         if sub.blackboxes:
             raise Unsupported(f"cut module {target.name} contains blackboxes "
@@ -663,7 +751,22 @@ class _Builder:
         self.cache[target.name] = sub
         return sub
 
-    def instance(self, c: Cell, sub: Model, clk_bit) -> None:
+    def _instance_tick(self, c: Cell, sub: Model, domain: str, what: str) -> Bus:
+        """The parent's tick input for the cut clock connected to `domain`."""
+        bits = c.connections.get(domain, ())
+        if len(bits) != 1 or isinstance(bits[0], str):
+            raise Unsupported(f"{what}: clock port {domain} is not driven by one net")
+        root = self.root_clock(bits[0])
+        name = self.domain_bits.get(root)
+        if name is None:
+            raise Unsupported(f"{what}: clock port {domain} is on {self.netname(root)!r}, "
+                              f"which is not a declared clock")
+        field = self.tick_fields.get(name)
+        if field is None:
+            raise Unsupported(f"{what}: no tick input for clock {name!r}")
+        return [Piece(1, Ref("i", field), 0)]
+
+    def instance(self, c: Cell, sub: Model) -> None:
         name = self.st_names.fresh(c.name)
         inst = Instance(name, c.name, sub)
         self.instances.append(inst)
@@ -680,10 +783,14 @@ class _Builder:
             self.drive(bits, Ref("w", f), f"{w} output {sig.origin}")
             self.node(f, sig.width, "field", [Ref("w", out_node), sig.name], w)
         inst.inp = self.names.fresh(f"{name}_in")
+        ticks = {field: domain for domain, field in sub.tick_fields.items()}
 
-        def fill(c=c, inst=inst, sub=sub):
+        def fill(c=c, inst=inst, sub=sub, ticks=ticks):
             buses = []
             for sig in sub.inputs:
+                if sig.name in ticks:
+                    buses.append(self._instance_tick(c, sub, ticks[sig.name], w))
+                    continue
                 bits = c.connections.get(sig.origin)
                 if not bits:
                     self.xsites.append(f"{w}: unconnected input {sig.origin} taken as 0")
@@ -702,14 +809,15 @@ class _Builder:
         self.deferred.append(fill)
         self.xsites += [f"{c.name}: {x}" for x in sub.xsites]
         self.assumptions += [f"{c.name}: {a}" for a in sub.assumptions
-                             if not a.startswith("one clock edge per step")]
+                             if not a.startswith(("one clock edge per step", "one step is one instant"))]
 
     def register(self, c: Cell) -> None:
         q, width = c.connections["Q"], c.param("WIDTH")
         origin = self.public_name(q) or c.name
         name = self.st_names.fresh(origin)
         init = self.init_of(q, origin)
-        var = StateVar(name, width, origin, init, cell=c.name, q_bits=tuple(q))
+        domain = self.clock_domain(c.connections["CLK"][0], _where(c))
+        var = StateVar(name, width, origin, init, cell=c.name, q_bits=tuple(q), clock=domain)
         self.states.append(var)
         gate = self.gates.get(c.connections["CLK"][0])
         if gate and not c.param("CLK_POLARITY"):
@@ -730,7 +838,7 @@ class _Builder:
             self.drive(q, Ref("s", name), _where(c))
             def fill(c=c, var=var):
                 nxt = self.fresh_wire("n")
-                self.node(nxt, var.width, "bus", [data()], _where(c))
+                self.node(nxt, var.width, "bus", [self.hold_on_tick(var, data(), _where(c))], _where(c))
                 var.next = nxt
         else:
             eff = self.names.fresh(f"q_{name}")
@@ -743,7 +851,8 @@ class _Builder:
                 self.node(eff, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv),
                                                    [Piece(var.width, Ref("s", var.name), 0)]], _where(c))
                 nxt = self.fresh_wire("n")
-                self.node(nxt, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv), data()], _where(c))
+                held = self.hold_on_tick(var, data(), _where(c))
+                self.node(nxt, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv), held], _where(c))
                 var.next = nxt
         self.deferred.append(fill)
 
@@ -809,7 +918,9 @@ class _Builder:
         q, width = c.connections["Q"], c.param("WIDTH")
         origin = self.public_name(q) or c.name
         name = self.st_names.fresh(origin)
-        var = StateVar(name, width, origin, self.init_of(q, origin), cell=c.name, q_bits=tuple(q))
+        domain = self.clock_domain(en[0], _where(c))
+        var = StateVar(name, width, origin, self.init_of(q, origin), cell=c.name, q_bits=tuple(q),
+                       clock=domain)
         self.states.append(var)
         eff = rv = pol = None
         held = [Piece(width, Ref("s", name), 0)]
@@ -827,15 +938,16 @@ class _Builder:
             data = self.fresh_wire("le")
             self.node(data, var.width, "mux", [held, d, self.gate_enable(c.connections["EN"][0])], _where(c))
             nxt = self.fresh_wire("n")
+            ticked = self.hold_on_tick(var, [Piece(var.width, Ref("w", data), 0)], _where(c))
             if c.type == "$adlatch":
                 rst = self.bus(c.connections["ARST"], _where(c) + " ARST")
                 rst_next = self.next_bus(c.connections["ARST"], _where(c) + " ARST")
                 self.node(eff, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv),
                                                    [Piece(var.width, Ref("s", var.name), 0)]], _where(c))
-                self.node(nxt, var.width, "arst", [pol, rst_next, Piece(var.width, None, 0, rv),
-                                                   [Piece(var.width, Ref("w", data), 0)]], _where(c))
+                self.node(nxt, var.width, "arst", [pol, rst_next, Piece(var.width, None, 0, rv), ticked],
+                          _where(c))
             else:
-                self.node(nxt, var.width, "bus", [[Piece(var.width, Ref("w", data), 0)]], _where(c))
+                self.node(nxt, var.width, "bus", [ticked], _where(c))
             var.next = nxt
         self.deferred.append(fill)
         note = ("a latch on a gated clock is transparent in the high phase after a rising edge whose gate "
@@ -877,6 +989,37 @@ class _Builder:
     def root_clock(self, bit):
         return self.gates[bit][0] if bit in self.gates else bit
 
+    def clock_domain(self, bit, what: str) -> str | None:
+        """The declared domain of a clock pin (through a declared clock gate)."""
+        if not self.multiclock:
+            return None
+        if isinstance(bit, str):
+            raise Unsupported(f"{what}: clock pin is a constant")
+        root = self.root_clock(bit)
+        name = self.domain_bits.get(root)
+        if name is None:
+            raise Unsupported(f"{what}: clocked by {self.netname(root)!r}, which is not a declared clock "
+                              f"({', '.join(self.clocks)})")
+        return name
+
+    def tick(self, domain: str | None) -> Bus | None:
+        """The 1-bit `tick_<clk>` input of a domain, in a multi-clock model."""
+        if not self.multiclock or domain is None:
+            return None
+        field = self.tick_fields.get(domain)
+        if field is None:
+            raise Unsupported(f"no tick input for clock {domain!r}")
+        return [Piece(1, Ref("i", field), 0)]
+
+    def hold_on_tick(self, var: StateVar, data: Bus, what: str) -> Bus:
+        """`tick ? data : s` for a register of `var`'s domain."""
+        tick = self.tick(var.clock)
+        if tick is None:
+            return data
+        w = self.fresh_wire("tk")
+        self.node(w, var.width, "mux", [[Piece(var.width, Ref("s", var.name), 0)], data, tick], what)
+        return [Piece(var.width, Ref("w", w), 0)]
+
     def gate_enable(self, gbit: int) -> Bus:
         """The OR of a gate's enables, as a 1-bit bus (one node per gate)."""
         if gbit not in self.gate_en:
@@ -902,7 +1045,7 @@ class _Builder:
                 return self.mod.net_attributes[name][attr]
         return None
 
-    def memory(self, c: Cell, clk_bit) -> None:
+    def memory(self, c: Cell) -> None:
         p = c.param
         size, width, offset, abits = p("SIZE"), p("WIDTH"), p("OFFSET"), p("ABITS")
         origin = c.parameters.get("MEMID", c.name).lstrip("\\")
@@ -921,16 +1064,26 @@ class _Builder:
         conn = c.connections
         rd_data = conn["RD_DATA"]
         sync_reads = []
+
+        def port_clock(bit, pol: int, what: str) -> str | None:
+            if self.multiclock:
+                if pol != 1:
+                    raise Unsupported(f"{what}: a falling-edge memory port in a multi-clock design")
+                return self.clock_domain(bit, what)
+            if bit != self._clk_bit or pol != self.edge:
+                raise Unsupported(f"{what}: on another clock or edge")
+            return None
+
         for k in range(n_rd):
             data = rd_data[k * width:(k + 1) * width]
             if (p("RD_CLK_ENABLE") >> k) & 1:
-                if conn["RD_CLK"][k] != clk_bit or (p("RD_CLK_POLARITY") >> k) & 1 != self.edge:
-                    raise Unsupported(f"{_where(c)}: read port {k} on another clock or edge")
+                domain = port_clock(conn["RD_CLK"][k], (p("RD_CLK_POLARITY") >> k) & 1,
+                                    f"{_where(c)} read port {k}")
                 word = lambda param: _bits_value(
                     str(c.parameters[param])[::-1][k * width:(k + 1) * width][::-1] or "0",
                     f"{origin} read port {k} {param}", self.xsites)
                 reg = StateVar(self.st_names.fresh(f"{name}_rd{k}"), width, f"{origin} read port {k}",
-                               word("RD_INIT_VALUE"), cell=f"{c.name}#rd{k}")
+                               word("RD_INIT_VALUE"), cell=f"{c.name}#rd{k}", clock=domain)
                 self.states.append(reg)
                 arst = conn["RD_ARST"][k] != "0"
                 if arst:  # visible value while reset is asserted: like a $adff
@@ -949,11 +1102,13 @@ class _Builder:
                     self.node(w, width, "memRead", [Ref("s", name), offset, addr], _where(c))
                 self.deferred.append(fill_async)
                 self.xsites.append(f"memory {origin} read port {k}: out-of-range address reads 0")
+        write_clocks = []
         for j in range(n_wr):
             if not (p("WR_CLK_ENABLE") >> j) & 1:
                 raise Unsupported(f"{_where(c)}: asynchronous write port {j}")
-            if conn["WR_CLK"][j] != clk_bit or (p("WR_CLK_POLARITY") >> j) & 1 != self.edge:
-                raise Unsupported(f"{_where(c)}: write port {j} on another clock or edge")
+            write_clocks.append(port_clock(conn["WR_CLK"][j], (p("WR_CLK_POLARITY") >> j) & 1,
+                                           f"{_where(c)} write port {j}"))
+        mem.write_clocks = write_clocks
         if n_wr > 1:
             self.xsites.append(f"memory {origin}: colliding writes resolve in port order (later wins)")
 
@@ -963,10 +1118,16 @@ class _Builder:
             for j in range(n_wr):
                 nxt = self.fresh_wire("m")
                 sl = lambda bits, w: bits[j * w:(j + 1) * w]
+                en = self.bus(sl(conn["WR_EN"], width), f"{origin} write enable {j}")
+                tick = self.tick(write_clocks[j])
+                if tick is not None:
+                    gated = self.fresh_wire("we")
+                    self.node(gated, width, "and", [False, width, en, tick], _where(c))
+                    en = [Piece(width, Ref("w", gated), 0)]
                 self.node(nxt, 0, "memWrite", [cur, offset,
                                                self.bus(sl(conn["WR_ADDR"], abits), f"{origin} write addr {j}"),
                                                self.bus(sl(conn["WR_DATA"], width), f"{origin} write data {j}"),
-                                               self.bus(sl(conn["WR_EN"], width), f"{origin} write enable {j}")],
+                                               en],
                           _where(c))
                 cur = Ref("w", nxt)
                 after.append(cur)
@@ -1002,10 +1163,16 @@ class _Builder:
                     rst = self.bus(conn["RD_ARST"][k:k + 1], f"{origin} read arst {k}")
                     self.node(eff, width, "arst", [True, rst, Piece(width, None, 0, arv),
                                                    [Piece(width, Ref("s", reg.name), 0)]], _where(c))
+                    held_next = self.hold_on_tick(reg, [Piece(width, Ref("w", nxt), 0)], _where(c))
                     after_arst = self.fresh_wire("n")
                     self.node(after_arst, width, "arst", [True, rst, Piece(width, None, 0, arv),
-                                                          [Piece(width, Ref("w", nxt), 0)]], _where(c))
+                                                          held_next], _where(c))
                     nxt = after_arst
+                elif self.tick(reg.clock) is not None:
+                    held_next = self.hold_on_tick(reg, [Piece(width, Ref("w", nxt), 0)], _where(c))
+                    after_tick = self.fresh_wire("n")
+                    self.node(after_tick, width, "bus", [held_next], _where(c))
+                    nxt = after_tick
                 reg.next = nxt
         self.deferred.append(fill)
 
@@ -1113,5 +1280,6 @@ def model_name(top: str) -> str:
 
 def build(netlist: Netlist, design: Design | None = None, name: str | None = None) -> Model:
     """The model of the top module; cut modules become `Model.instances`."""
-    b = _Builder(netlist, design, name or model_name(netlist.top))
+    multiclock = bool(design is not None and len(design.clock_ports or []) > 1)
+    b = _Builder(netlist, design, name or model_name(netlist.top), multiclock=multiclock)
     return b.build()

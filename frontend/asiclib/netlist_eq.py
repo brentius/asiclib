@@ -71,6 +71,19 @@ from asiclib.yosys import elaborate, elaborate_netlist
 _ANON = re.compile(r"^_\d+_$")
 
 
+def _domain_of(model: Model, var) -> str:
+    """A register's clock domain (empty in a one-clock model)."""
+    return (getattr(var, "clock", None) or "")
+
+
+def _domain(model: Model, name: str) -> str:
+    mapping = getattr(model, "_domain_map", None)
+    if mapping is None:
+        mapping = {v.name: _domain_of(model, v) for v in model.states}
+        model._domain_map = mapping
+    return mapping.get(name, "")
+
+
 @dataclass
 class FlopMatch:
     field: str      # the netlist State field
@@ -158,19 +171,33 @@ def _input_dependent(model: Model, ref: tuple[str, str, int]) -> bool:
 
 
 def _net_candidates(model: Model, gnames: dict, rtl_key_bit: dict,
-                    reached: list[tuple[int, bool]], hint: str | None
+                    reached: list[tuple[int, bool]], hint: str | None, domain: str = ""
                     ) -> list[tuple[tuple[str, str, int], bool, str]]:
     """(RTL net bit, inverted, the net name) for names the flop carries, or for
     its instance-name hint. Only nets that are the state or an input-free wire
-    are kept: `abs` is a function of the RTL state, with no inputs."""
+    are kept: `abs` is a function of the RTL state, with no inputs. A wire whose
+    cone reads another clock domain is not a candidate for this flop."""
     out: list[tuple[tuple[str, str, int], bool, str]] = []
+
+    def in_domain(ref: tuple[str, str, int]) -> bool:
+        if ref[0] == "s":
+            return _domain(model, ref[1]) == domain
+        if ref[0] != "w":
+            return False
+        for n in model.cone([ref[1]]):
+            for a in n.args:
+                for p in (a if isinstance(a, list) else [a]):
+                    if isinstance(p, Ref) and p.space == "s" and _domain(model, p.name) != domain:
+                        return False
+        return True
 
     def add(key: tuple[str, int], via: str, inv: bool) -> None:
         bit = rtl_key_bit.get(key)
         if bit is None:
             return
         ref = model.bit_refs.get(bit)
-        if ref is None or ref[0] not in ("s", "w") or _input_dependent(model, ref):
+        if ref is None or ref[0] not in ("s", "w") or _input_dependent(model, ref) \
+                or not in_domain(ref):
             return
         if all(c[0] != ref or c[1] != inv for c in out):
             out.append((ref, inv, via))
@@ -306,8 +333,10 @@ def match_flops(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist,
             for name, idx in gnames.get(bit, []):
                 for key in _name_forms(name, idx):
                     if key in where:
-                        found = (where[key], inv, f"{name}[{idx}]")
-                        break
+                        reg, rbit = where[key]
+                        if _domain(rtl, reg) == _domain_of(gate, v):
+                            found = ((reg, rbit), inv, f"{name}[{idx}]")
+                            break
                 if found:
                     break
             for y, neg in fanout.get(bit, []):
@@ -385,13 +414,15 @@ def _decoder_options(vals: list[int], mine: str, flip: str, skip: int) -> list[t
 
 
 def _search_decoder(reg_vals: dict[str, list[int]], mine: str, flip: str,
-                    skip: int) -> tuple[str, int, bool] | None:
+                    skip: int, domain_ok=lambda reg: True) -> tuple[str, int, bool] | None:
     """A register `R` and value `k` whose decoder traces exactly like an unnamed
     flop: `mine` is 1 only where `R` takes `k`."""
     ones = [n for n, c in enumerate(mine) if c == "1"]
     if not ones:
         return None
     for reg, vals in reg_vals.items():
+        if not domain_ok(reg):
+            continue
         k = vals[ones[0] + skip]
         if any(vals[n + skip] != k for n in ones[1:]):
             continue
@@ -419,7 +450,8 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
     hints, net_hints = hints or {}, net_hints or {}
     cache = cache if cache is not None else {}
     reached = {v.name: _reached(fanout, v.q_bits[0]) for v in flops}
-    cands = {v.name: _net_candidates(rtl, gnames, rtl_key_bit, reached[v.name], net_hints.get(v.name))
+    cands = {v.name: _net_candidates(rtl, gnames, rtl_key_bit, reached[v.name], net_hints.get(v.name),
+                                     _domain_of(gate, v))
              for v in flops}
     # one probe per distinct wire bit, printed in the same Lean run as the state
     probe_of: dict[tuple[str, int], str] = {}
@@ -449,9 +481,13 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
     for v in flops:
         mine = "".join(row[v.name] for row in tra.gt[skip:])
         flip = _flip(mine)
+        dom = _domain_of(gate, v)
+        hint = hints.get(v.name)
+        if hint is not None and _domain(rtl, hint[0]) != dom:
+            hint = None
         # a register's name on the flop instance settles its polarity
-        if v.name in hints:
-            reg, bit = hints[v.name]
+        if hint is not None:
+            reg, bit = hint
             vals = "".join(_bit_values(tra.rt, reg, bit, widths)[skip:])
             if vals in (mine, flip):
                 inv = vals == flip
@@ -471,7 +507,7 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
         decs: list[tuple[str, int, bool]] = []
         for base in bases:
             reg = reg_of_name.get(base) or reg_of_name.get(base.rsplit(".", 1)[-1])
-            if reg is None or widths[reg] <= 1 or reg not in reg_vals:
+            if reg is None or widths[reg] <= 1 or reg not in reg_vals or _domain(rtl, reg) != dom:
                 continue
             for k, inv in _decoder_options(reg_vals[reg], mine, flip, skip):
                 if (reg, k, inv) not in decs:
@@ -485,6 +521,7 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
             continue
         # a register bit (or its complement) with the flop's values
         regs = [(r, False) for r in sig.get(mine, [])] + [(r, True) for r in sig.get(flip, [])]
+        regs = [c for c in regs if _domain(rtl, c[0][0]) == dom]
         free = [c for c in regs if c[0] not in taken]
         regs = free or regs
         if regs:
@@ -511,7 +548,7 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
                                      inv, via, net=ref, defname=probe_of[(ref[1], ref[2])], init=init))
             continue
         # an unnamed decoder: `mine` is 1 exactly where a register takes one value
-        found = _search_decoder(reg_vals, mine, flip, skip)
+        found = _search_decoder(reg_vals, mine, flip, skip, lambda reg: _domain(rtl, reg) == dom)
         if found is not None:
             reg, k, inv = found
             out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, 0, inv,
@@ -526,8 +563,8 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
         if fallback is not None:
             out.append(fallback)
             continue
-        if v.name in hints:
-            reg, bit = hints[v.name]
+        if hint is not None:
+            reg, bit = hint
             raise ASIClibError(f"netlist flop {v.cell} ({v.name}) is named after RTL register "
                                f"{reg} bit {bit}, but its values over {SIG_CYCLES} random cycles "
                                f"are neither that bit's nor its complement's, nor a decoder of it")
@@ -670,14 +707,15 @@ def invariant_candidates(rtl: Model, matches: list[FlopMatch], tra: Traces
     keys = _next_keys(rtl, tra)
     cands = []
     for v in rtl.states:
+        dom = _domain(rtl, v.name)
         for k in range(v.width):
             if (v.name, k) in covered:
                 continue
             s = "".join(row[v.name][v.width - 1 - k] for row in tra.rt[skip:])
-            pool = [c for c in sig.get(s, []) if c in covered]
+            pool = [c for c in sig.get(s, []) if c in covered and _domain(rtl, c[0]) == dom]
             inverted = False
             if not pool:
-                pool = [c for c in sig.get(_flip(s), []) if c in covered]
+                pool = [c for c in sig.get(_flip(s), []) if c in covered and _domain(rtl, c[0]) == dom]
                 inverted = True
             if not pool:
                 continue

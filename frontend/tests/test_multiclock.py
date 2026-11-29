@@ -1,0 +1,157 @@
+"""Multiple clock domains (M6): one step per instant at which any subset of the
+clocks rises, and one free `tick_<clk>` input per clock. A flop of a domain
+takes its next value on its tick and holds otherwise.
+
+The designs are hand-written: two counters on independent clocks, a toggle
+synchroniser across domains, and a flop on a clock the design did not declare.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from asiclib import check, config, difftest, invariant, ir, tools
+from asiclib.errors import ASIClibError
+from asiclib.yosys import elaborate
+
+REPO = Path(__file__).resolve().parents[2]
+needs_tools = pytest.mark.skipif(
+    any(tools.find(t) is None for t in ("yosys", "iverilog", "vvp", "lake", "pono")),
+    reason="needs yosys, iverilog, lake and pono")
+
+
+def _design(tmp_path: Path, top: str, text: str, clocks: list[str]) -> config.Design:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    src = tmp_path / f"{top}.v"
+    src.write_text(text, encoding="utf-8")
+    d = config.from_files(top, [str(src)])
+    d.clock_ports = list(clocks)
+    d.clock = clocks[0] if clocks else None
+    return d
+
+
+COUNTERS = """
+module two_counters (input clk_a, input clk_b, input en_b,
+                     output reg [3:0] a, output reg [3:0] b);
+  reg a_seen;
+  initial begin a = 0; b = 0; a_seen = 0; end
+  always @(posedge clk_a) begin
+    if (a == 4'd5) a_seen <= 1'b1;
+    else           a <= a + 4'd1;
+  end
+  always @(posedge clk_b) if (en_b) b <= b + 4'd1;
+  // one domain only: it holds for every interleaving of the clocks
+  always @* if (a_seen) assert (a == 4'd5);
+endmodule
+"""
+
+
+@needs_tools
+def test_independent_counters_model_difftest_and_prove(tmp_path):
+    d = _design(tmp_path, "two_counters", COUNTERS, ["clk_a", "clk_b"])
+    model = ir.build(elaborate(d, tmp_path / "y"), d)
+    assert model.clocks == ["clk_a", "clk_b"]
+    assert set(model.tick_fields) == {"clk_a", "clk_b"}
+    assert {v.name: v.clock for v in model.states} == {
+        "a": "clk_a", "a_seen": "clk_a", "b": "clk_b"}
+    result = difftest.difftest(d, model, 250, 11, tmp_path / "diff")
+    assert result.ok, result.render()
+    proof = invariant.prove(model, tmp_path / "prove", timeout=180)
+    assert proof.ok, proof.render()
+
+
+TOGGLE = """
+module cdc_toggle (input clk_a, input clk_b, input req, output ack);
+  reg a_tog, seen, a_d1, a_d2;
+  reg s1, s2;
+  initial begin a_tog = 0; seen = 0; a_d1 = 0; a_d2 = 0; s1 = 0; s2 = 0; end
+  always @(posedge clk_a) begin
+    if (req) begin a_tog <= ~a_tog; seen <= 1'b1; end
+    a_d1 <= a_tog;
+    a_d2 <= a_d1;
+  end
+  // the two-flop synchroniser: b samples the a-domain toggle
+  always @(posedge clk_b) begin
+    s1 <= a_tog;
+    s2 <= s1;
+  end
+  assign ack = s2;
+  always @* assert (!ack || seen);          // correct: ack only after req was seen
+endmodule
+"""
+
+WRONG = TOGGLE.replace("always @* assert (!ack || seen);          // correct: ack only after req was seen",
+                       "always @* assert (ack == a_d2);           // holds only at a fixed clock ratio")
+
+
+@needs_tools
+def test_synchroniser_safety_is_proved_and_ratio_assumption_refuted(tmp_path):
+    d = _design(tmp_path / "ok", "cdc_toggle", TOGGLE, ["clk_a", "clk_b"])
+    model = ir.build(elaborate(d, tmp_path / "ok" / "y"), d)
+    proof = invariant.prove(model, tmp_path / "ok" / "prove", timeout=180)
+    assert proof.ok, proof.render()
+
+    bad = _design(tmp_path / "bad", "cdc_toggle", WRONG, ["clk_a", "clk_b"])
+    bad_model = ir.build(elaborate(bad, tmp_path / "bad" / "y"), bad)
+    refuted = invariant.prove(bad_model, tmp_path / "bad" / "prove", timeout=180)
+    assert refuted.status == "refuted", refuted.render()
+
+
+THREE = """
+module three (input clk_a, input clk_b, input clk_c, input d,
+              output reg q, output reg r, output reg s);
+  always @(posedge clk_a) q <= d;
+  always @(posedge clk_b) r <= d;
+  always @(posedge clk_c) s <= d;    // clk_c is not declared
+endmodule
+"""
+
+
+@needs_tools
+def test_flop_on_undeclared_clock_is_named(tmp_path):
+    d = _design(tmp_path, "three", THREE, ["clk_a", "clk_b"])
+    with pytest.raises(ASIClibError, match="clk_c") as exc:
+        ir.build(elaborate(d, tmp_path / "y"), d)
+    message = str(exc.value)
+    assert "clocked by" in message and "$dff" in message
+
+
+@needs_tools
+def test_check_two_clock_example(tmp_path):
+    report = check.run(REPO / "examples" / "two_clocks" / "design.toml", tmp_path)
+    by = {s.name: s.status for s in report.steps}
+    for name in ("inventory", "model", "difftest", "prove"):
+        assert by[name] == check.PASS, report.render()
+    assert by["reset"] == check.SKIP and report.ok
+
+
+IFACE = """
+module ifc (input clk_a, input clk_b, input m_ready,
+            output m_valid, output [7:0] m_data);
+  assign m_valid = 1'b1;
+  assign m_data = 8'd0;
+endmodule
+"""
+
+
+@needs_tools
+def test_interface_history_lives_in_its_clock(tmp_path):
+    from dataclasses import replace
+    from asiclib import protocols
+
+    d = _design(tmp_path, "ifc", IFACE, ["clk_a", "clk_b"])
+    d = replace(d, interfaces=protocols.parse("t", {
+        "slow": {"protocol": "valid_ready", "role": "source", "clock": "clk_b",
+                 "valid": "m_valid", "ready": "m_ready", "data": ["m_data"]},
+        "fast": {"protocol": "valid_ready", "role": "source",
+                 "valid": "m_valid", "ready": "m_ready", "data": ["m_data"]},
+    }))
+    net = elaborate(d, tmp_path / "y")
+    _, text = protocols.wrapper_text(d, net, d.interfaces)
+    assert "always @(posedge slow_clk) begin" in text       # the declared clock
+    assert "always @(posedge fast_clk) begin" in text       # the first clock
+    wrapped = protocols.wrap(d, net, d.interfaces, tmp_path / "w")
+    model = ir.build(elaborate(wrapped, tmp_path / "y2"), wrapped)
+    assert {"clk_a", "clk_b"} <= {v.clock for v in model.states}
