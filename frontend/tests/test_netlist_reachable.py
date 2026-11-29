@@ -129,6 +129,84 @@ endmodule
 # A netlist that really is different: the same decoders, but q reads st[1].
 FSM_GL_BAD = FSM_GL.replace("  assign q = st[3];", "  assign q = st[1];")
 
+# The same one-hot recode without the `none` default: every decoder is 0 in the
+# unreachable codes 5, 6, 7, and the netlist then nexts to all-zero instead of
+# state 0. The all-states step lemma is false; on the reachable states
+# {0,1,2,3,4} it is true, so `st ∈ {0,1,2,3,4}` is exactly what the proof needs.
+FSM_GL_VALUE = FSM_GL.replace("  OR2x1 e0g (.A(none), .B(st[1]), .Y(e0t));",
+                              "  assign e0t = st[1];")
+
+# A walking-zero register: `h <= {1'b1, h[7:1]}` from 0 reaches
+# {0, 0x80, 0xC0, ..., 0xFF} -- ones fill in from the top, zeros shrink from the
+# bottom. The netlist replaces each shift bit `h[i+1]` by `h[i] | h[i+1]`, which
+# agrees on that set (a 1 only ever sits above a 1) but differs on an
+# unreachable value such as 0x40 (a 1 below a 0).
+WALK_RTL = """
+module walk(input clk, output [7:0] q);
+  reg [7:0] h;
+  always @(posedge clk) h <= {1'b1, h[7:1]};
+  assign q = h;
+endmodule
+"""
+
+WALK_GL = """
+module walk(clk, q);
+  input clk;
+  output [7:0] q;
+  wire [7:0] h;
+  wire [6:0] o;
+  OR2x1 r0 (.A(h[0]), .B(h[1]), .Y(o[0]));
+  OR2x1 r1 (.A(h[1]), .B(h[2]), .Y(o[1]));
+  OR2x1 r2 (.A(h[2]), .B(h[3]), .Y(o[2]));
+  OR2x1 r3 (.A(h[3]), .B(h[4]), .Y(o[3]));
+  OR2x1 r4 (.A(h[4]), .B(h[5]), .Y(o[4]));
+  OR2x1 r5 (.A(h[5]), .B(h[6]), .Y(o[5]));
+  OR2x1 r6 (.A(h[6]), .B(h[7]), .Y(o[6]));
+  DFFRx1 f0 (.CLK(clk), .D(o[0]), .RN(1'b1), .Q(h[0]));
+  DFFRx1 f1 (.CLK(clk), .D(o[1]), .RN(1'b1), .Q(h[1]));
+  DFFRx1 f2 (.CLK(clk), .D(o[2]), .RN(1'b1), .Q(h[2]));
+  DFFRx1 f3 (.CLK(clk), .D(o[3]), .RN(1'b1), .Q(h[3]));
+  DFFRx1 f4 (.CLK(clk), .D(o[4]), .RN(1'b1), .Q(h[4]));
+  DFFRx1 f5 (.CLK(clk), .D(o[5]), .RN(1'b1), .Q(h[5]));
+  DFFRx1 f6 (.CLK(clk), .D(o[6]), .RN(1'b1), .Q(h[6]));
+  DFFRx1 f7 (.CLK(clk), .D(1'b1), .RN(1'b1), .Q(h[7]));
+  assign q = h;
+endmodule
+"""
+
+# A real difference on a reachable state: the top shift bit is an AND, so
+# 0xC0, 0xE0, ... differ from the RTL.
+WALK_GL_BAD = WALK_GL.replace("OR2x1 r6 (.A(h[6]), .B(h[7]), .Y(o[6]));",
+                              "AND2x1 r6 (.A(h[6]), .B(h[7]), .Y(o[6]));")
+
+# A wide (16-bit) walking-one register. Its reachable set is 17 values, too wide
+# for a proactive cut, so only the step-lemma counterexample can name it; this
+# is the `u_ph`/`u_core_ir` case of the Metronome run.
+WIDE_RTL = """
+module wide(input clk, output [15:0] q);
+  reg [15:0] w;
+  always @(posedge clk) w <= {w[14:0], 1'b1};
+  assign q = w;
+endmodule
+"""
+
+_WIDE_MID = "\n".join(
+    f"  OR2x1 r{i} (.A(w[{i - 1}]), .B(w[{i}]), .Y(o[{i}]));" for i in range(1, 16))
+_WIDE_FLOP = "\n".join(
+    f"  DFFRx1 f{i} (.CLK(clk), .D(o[{i}]), .RN(1'b1), .Q(w[{i}]));" for i in range(1, 16))
+WIDE_GL = f"""
+module wide(clk, q);
+  input clk;
+  output [15:0] q;
+  wire [15:0] w;
+  wire [15:0] o;
+{_WIDE_MID}
+  DFFRx1 f0 (.CLK(clk), .D(1'b1), .RN(1'b1), .Q(w[0]));
+{_WIDE_FLOP}
+  assign q = w;
+endmodule
+"""
+
 
 def _design(tmp_path: Path, name: str, rtl: str, gl: str) -> config.Design:
     rtl_path = tmp_path / f"{name}.v"
@@ -189,3 +267,94 @@ def test_different_netlist_fails(tmp_path):
     _, result = netlist_eq.prove(design, tmp_path / "w")
     assert not result.ok
     assert "FAILED" in result.render()
+
+
+@needs_tools
+def test_unreachable_fsm_codes_need_a_value_set(tmp_path):
+    """The one-hot netlist nexts to all-zero from every unreachable code, so the
+    all-states step lemma is false. It is true on `st ∈ {0,1,2,3,4}`, proposed
+    from the decoder values (and the value trace) and proved inductive."""
+    design = _design(tmp_path, "fsm3", FSM_RTL, FSM_GL_VALUE)
+    matches, result = netlist_eq.prove(design, tmp_path / "w")
+    assert result.ok, result.render()
+    decoders = sorted(m.decoder[1] for m in matches if m.decoder is not None)
+    assert decoders == [0, 1, 2, 3, 4]
+    text = (tmp_path / "w" / "GlCheck.lean").read_text(encoding="utf-8")
+    assert "def inv (s :" in text and "BoundedRefines.ofInv" in text
+    # the value-set conjunct is in the invariant, not just a decoder map
+    assert "st == 0#3" in text and "st == 4#3" in text
+    assert "inv s = true →" in text
+
+
+@needs_tools
+def test_walking_zero_needs_a_value_set(tmp_path):
+    """The netlist's shift bit is `h[i] | h[i+1]`, which agrees with the RTL on
+    the walking-zero reachable set only; `h ∈ V` is proposed from a rich trace
+    and proved inductive."""
+    design = _design(tmp_path, "walk", WALK_RTL, WALK_GL)
+    matches, result = netlist_eq.prove(design, tmp_path / "w")
+    assert result.ok, result.render()
+    assert len(matches) == 8 and not any(m.inverted for m in matches)
+    text = (tmp_path / "w" / "GlCheck.lean").read_text(encoding="utf-8")
+    assert "def inv (s :" in text
+    # the walk: zero, then 0x80, 0xC0, ... 0xFF
+    assert "h == 0#8" in text and "h == 128#8" in text and "h == 255#8" in text
+    assert "inv s = true →" in text
+
+
+@needs_tools
+def test_walking_zero_different_netlist_fails(tmp_path):
+    design = _design(tmp_path, "walk", WALK_RTL, WALK_GL_BAD)
+    _, result = netlist_eq.prove(design, tmp_path / "w")
+    assert not result.ok
+    assert "FAILED" in result.render()
+
+
+@needs_tools
+def test_counterexample_guided_candidates(tmp_path, monkeypatch):
+    """With every proactive value set suppressed, the search proves the map's
+    per-group step lemmas in small files, reads `s.st = 7#3` from bv_decide's
+    counterexample, and adds `st ∈ {0,1,2,3,4}` — which then proves the run."""
+    original = netlist_eq.invariant_candidates
+
+    def equalities_only(rtl, matches, tra, values=None):
+        return [c for c in original(rtl, matches, tra, values) if c.kind == "equality"]
+
+    monkeypatch.setattr(netlist_eq, "invariant_candidates", equalities_only)
+    monkeypatch.setattr(netlist_eq, "PROBE_EMPTY", True)
+    design = _design(tmp_path, "fsm3", FSM_RTL, FSM_GL_VALUE)
+    _, result = netlist_eq.prove(design, tmp_path / "w")
+    assert result.ok, result.render()
+    assert "counterexample-guided" in result.notes
+    text = (tmp_path / "w" / "GlCheck.lean").read_text(encoding="utf-8")
+    assert "st == 0#3" in text and "st == 4#3" in text
+
+
+@needs_tools
+def test_wide_register_value_set_from_counterexample(tmp_path):
+    """A 16-bit register's 17-value reachable set is too wide to propose up
+    front; the all-states lemma fails, the probe reads the assigned value, and
+    the guided candidate `q ∈ {0,1,3,...,65535}` proves the run."""
+    design = _design(tmp_path, "wide", WIDE_RTL, WIDE_GL)
+    _, result = netlist_eq.prove(design, tmp_path / "w")
+    assert result.ok, result.render()
+    assert "counterexample-guided" in result.notes
+    text = (tmp_path / "w" / "GlCheck.lean").read_text(encoding="utf-8")
+    assert "def inv (s :" in text
+    assert "q == 0#16" in text and "q == 65535#16" in text
+
+
+def test_counterexample_parser():
+    """`bv_decide` prints `s.partN.name = v#w`; the parser maps it back."""
+    text = """
+    Consider the following assignment:
+    s.part1.u_host_st = 7#3
+    s.u_dr = 254#8
+    s.flag = true
+    i.rst_n = 1#1
+    """
+    found = netlist_eq.counterexamples(text)
+    assert found["part1.u_host_st"] == (7, 3)
+    assert found["u_dr"] == (254, 8)
+    assert found["flag"] == (1, 1)
+    assert "rst_n" not in found

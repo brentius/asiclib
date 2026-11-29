@@ -41,6 +41,17 @@ reachable states:
   name match and the flop is matched to the decoder; `abs` reads a `def` for
   `R == k`.
 
+The step lemma can also fail on an unreachable register *value*: synthesis
+simplifies the next logic using values the RTL never reaches (`st = 7` in a
+five-state FSM, a walking-zero shift register). `invariant_candidates` therefore
+proposes `R ∈ V` value sets from a rich reachable-value trace (and the
+decoder/one-hot/constant-bit shapes synthesis exploits), alongside the
+register-correspondence equalities. All of them go through the same greedy
+Houdini loop, so Lean rejects a wrong one. The search can also prove the map's
+per-group step lemmas in small Lean files and turn the `bv_decide`
+counterexamples (`s.part1.u_host_st = 7#3`) back into value-set candidates for
+exactly the registers the trace missed.
+
 Every proposed match, name matches included, is checked against the value
 trace before Lean (`check_matches`); a wrong state map fails the run.
 
@@ -55,10 +66,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+import os
 from pathlib import Path
 import re
 import tempfile
 import time
+from typing import Callable
 
 from asiclib import emit_lean
 from asiclib.config import Design
@@ -607,8 +620,111 @@ def init_matches(rtl: Model, gate: Model, matches: list[FlopMatch]) -> bool:
 # The invariant: what synthesis merged or re-encoded holds on reachable states
 
 
-MAX_INVARIANT_CANDIDATES = 128
-MAX_PARTNERS = 4
+def _knob(name: str, default: int) -> int:
+    """A tuning knob, overridable from the environment (and by tests)."""
+    try:
+        return int(os.environ.get(f"ASICLIB_{name}", default))
+    except ValueError:
+        return default
+
+
+MAX_INVARIANT_CANDIDATES = _knob("MAX_INVARIANT_CANDIDATES", 128)
+MAX_PARTNERS = _knob("MAX_PARTNERS", 4)
+# Value-set invariants: a register whose reachable values the trace shows as a
+# proper subset of its width's values. The width bound keeps the Lean terms
+# small (an 8-bit register has 256 possible values); the cardinality bound keeps
+# a candidate a short disjunction. Synthesis only preserves reachable values, so
+# a register can be constrained this way even though its `abs` image is a plain
+# bit: the netlist's next logic may use a don't-care simplification.
+VALUE_SETS_ENABLED = bool(_knob("VALUE_SETS", 1))
+VALUE_SET_MAX_WIDTH = _knob("VALUE_SET_MAX_WIDTH", 8)
+VALUE_SET_GUIDED_WIDTH = _knob("VALUE_SET_GUIDED_WIDTH", 16)
+VALUE_SET_MAX_CARD = _knob("VALUE_SET_MAX_CARD", 24)
+MAX_VALUE_CANDIDATES = _knob("MAX_VALUE_CANDIDATES", 48)
+MAX_ONE_BIT_CANDIDATES = _knob("MAX_ONE_BIT_CANDIDATES", 8)
+VALUE_SET_RUNS = _knob("VALUE_SET_RUNS", 3)
+VALUE_SET_CYCLES = _knob("VALUE_SET_CYCLES", 500)
+MAX_SEARCH_ROUNDS = _knob("INVARIANT_ROUNDS", 3)
+MAX_GUIDED_PER_ROUND = _knob("MAX_GUIDED_PER_ROUND", 32)
+PROBE_WORKERS = _knob("PROBE_WORKERS", 3)
+PROBE_TIMEOUT = _knob("PROBE_TIMEOUT", 1800)
+MAX_PROBE_GROUPS = _knob("MAX_PROBE_GROUPS", 64)
+# Probe the step lemmas even with no candidate at all. Off by default: with
+# nothing to search for it would duplicate the main proof; the guidance tests
+# turn it on to exercise counterexamples -> candidates from scratch.
+PROBE_EMPTY = bool(_knob("PROBE_EMPTY", 0))
+
+
+@dataclass
+class Candidate:
+    """One conjunct of the reachable-state invariant: a Bool function of the
+    RTL state, proposed from traces and proved (or dropped) by Lean."""
+    desc: str
+    text: Callable[[str], str]
+    same_scope: bool = False
+    kind: str = "equality"      # equality | value | bit-const | at-most-one | constant
+    reg: str | None = None      # the register it constrains, when it is one
+
+    def __iter__(self):
+        """`(desc, text)`, so the old tuple-style consumers still work."""
+        return iter((self.desc, self.text))
+
+
+def _conjunction(cands: list[Candidate]) -> str:
+    return " &&\n    ".join(c.text("s") for c in cands)
+
+
+def _register_path(rtl: Model, reg: str) -> str:
+    return emit_lean.field_path(emit_lean.state_names(rtl), reg, str)
+
+
+def _valueset_candidate(rtl: Model, reg: str, vals, width: int, kind: str = "value") -> Candidate:
+    """`R ∈ vals`, as a disjunction of BitVec equalities `bv_decide` handles."""
+    path = _register_path(rtl, reg)
+    vals = tuple(sorted(set(int(v) for v in vals)))
+
+    def text(state: str, path=path, vals=vals, width=width) -> str:
+        return "(" + " || ".join(f"({state}).{path} == {v}#{width}" for v in vals) + ")"
+
+    return Candidate(f"{reg} in {{{','.join(str(v) for v in vals)}}}", text, False, kind, reg)
+
+
+def _constant_bit_candidate(rtl: Model, reg: str, values: set[int],
+                            width: int) -> Candidate | None:
+    """The bits of a register that never change in the trace: one subcube
+    candidate, e.g. for a wide field with unused high bits."""
+    path = _register_path(rtl, reg)
+    consts = []
+    for k in range(width):
+        bits = {(v >> k) & 1 for v in values}
+        if len(bits) == 1:
+            consts.append((k, bits.pop()))
+    if not consts:
+        return None
+    if len(consts) == width:
+        value = sum(b << k for k, b in consts)
+        return _valueset_candidate(rtl, reg, [value], width, kind="constant")
+
+    def text(state: str, path=path, width=width, consts=tuple(consts)) -> str:
+        terms = [f"({_bit_term(state, path, width, k)} == {b}#1)" for k, b in consts]
+        return "(" + " && ".join(terms) + ")"
+
+    spec = ",".join(f"{k}={b}" for k, b in consts)
+    return Candidate(f"{reg} bits {{{spec}}} constant", text, False, "bit-const", reg)
+
+
+def _at_most_one_candidate(rtl: Model, reg: str, values: set[int],
+                           width: int) -> Candidate | None:
+    """`R` is zero or one-hot: the strongest cheap structural value set for a
+    ring/one-hot register. Lean still decides whether it is inductive."""
+    if width < 2 or width > VALUE_SET_GUIDED_WIDTH or not values:
+        return None
+    if not all(v == 0 or (v & (v - 1)) == 0 for v in values):
+        return None
+    vals = sorted({0} | {1 << k for k in range(width)})
+    if len(values) >= 1 << width:
+        return None
+    return _valueset_candidate(rtl, reg, vals, width, kind="at-most-one")
 
 
 def _covered_bits(rtl: Model, matches: list[FlopMatch]) -> set[tuple[str, int]]:
@@ -683,18 +799,35 @@ def _next_keys(rtl: Model, tra: Traces) -> dict[str, object]:
     return {v.name: name(v.next) if v.next else None for v in rtl.states}
 
 
-def invariant_candidates(rtl: Model, matches: list[FlopMatch], tra: Traces
-                         ) -> list[tuple[str, "Callable[[str], str]"]]:
-    """Candidate equalities between RTL register bits (or a bit and a
-    complement) that hold on every cycle of the trace, one per bit that `abs`
-    does not read.
+def _decoder_value_sets(matches: list[FlopMatch]) -> dict[str, set[int]]:
+    """Per RTL register, the values its netlist decoders cover. LibreLane's
+    `FSM_RECODE` turns a binary state into one-hot flops `R == k`; if the RTL
+    reaches only those values, `R ∈ {k}` is the reachable-state invariant the
+    all-states step lemma is missing."""
+    out: dict[str, set[int]] = {}
+    for m in matches:
+        if m.decoder is not None:
+            out.setdefault(m.decoder[0], set()).add(m.decoder[1])
+    return out
 
-    Synthesis merges duplicate registers (two identical reset synchronisers,
-    say): `abs` maps the merged flop to one copy, but the netlist logic the flop
-    drives belongs to the other copy, so the step lemma holds only when the
-    copies are equal. The equality of a bit outside `abs`'s image with one in it
-    is exactly what the proof needs; Lean decides which candidates are
-    inductive (see `_houdini`)."""
+
+def invariant_candidates(rtl: Model, matches: list[FlopMatch], tra: Traces,
+                         values: dict[str, set[int]] | None = None) -> list[Candidate]:
+    """Candidate reachable-state constraints, in priority order.
+
+    Three families, all proposed from data and all proved (or dropped) by Lean:
+
+    * **Value sets.** A register whose traced reachable values are a proper
+      subset of its width's values: `R ∈ V`, as a disjunction of BitVec
+      equalities, `abs` still reads whichever bit the netlist matched.
+    * **Structural sets.** The values a register's netlist decoders cover, an
+      at-most-one (zero/one-hot) ring, and bits that never change (one subcube
+      per wide register). These are the cheap shapes synthesis exploits.
+    * **Register bit equalities.** The old duplicate-register candidates: a bit
+      outside `abs`'s image equal to (or the complement of) one inside it.
+
+    `values` is the rich reachable-value corpus (`_rich_values`); when absent,
+    only the structural families and the single run in `tra` are used."""
     widths = {v.name: v.width for v in rtl.states}
     names = emit_lean.state_names(rtl)
     skip = tra.skip
@@ -705,7 +838,67 @@ def invariant_candidates(rtl: Model, matches: list[FlopMatch], tra: Traces
             sig.setdefault(s, []).append((v.name, k))
     covered = _covered_bits(rtl, matches)
     keys = _next_keys(rtl, tra)
-    cands = []
+    cands: list[Candidate] = []
+
+    # 1. FSM re-encoding: the values the netlist's decoders cover. The trace
+    # can miss a state whose decoder the netlist implements implicitly (the
+    # one-hot recode need not spend a flop on every value), and the decoders can
+    # miss a state the trace saw; the union is the reachable set both agree on,
+    # and Lean decides whether it is inductive.
+    known = set()
+    if VALUE_SETS_ENABLED:
+        for reg, decoded in sorted(_decoder_value_sets(matches).items()):
+            width = widths[reg]
+            reach = (values or {}).get(reg) or set()
+            for vals, kind in ((decoded | reach, "decoder"), (decoded, "decoder"),
+                               (reach, "value")):
+                if 0 < len(vals) < 1 << width:
+                    c = _valueset_candidate(rtl, reg, vals, width, kind)
+                    if c.desc not in known:
+                        cands.append(c)
+                        known.add(c.desc)
+
+    # 2. Value sets from the rich trace, plus the cheap structural shapes.
+    if VALUE_SETS_ENABLED and values:
+        vcands: list[Candidate] = []
+        const1: list[Candidate] = []
+        for v in rtl.states:
+            width = v.width
+            reach = values.get(v.name) or set()
+            if not reach or len(reach) >= 1 << width:
+                continue
+            if width == 1:
+                # a constant bit; a huge configuration-latch bank would drown
+                # the real candidates, so these have their own small budget
+                if len(reach) == 1:
+                    c = _valueset_candidate(rtl, v.name, reach, 1, "constant")
+                    if c.desc not in known:
+                        const1.append(c)
+                        known.add(c.desc)
+                continue
+            if width <= VALUE_SET_MAX_WIDTH and len(reach) <= VALUE_SET_MAX_CARD:
+                c = _valueset_candidate(rtl, v.name, reach, width, "value")
+                if c.desc not in known:
+                    vcands.append(c)
+                    known.add(c.desc)
+            oh = _at_most_one_candidate(rtl, v.name, reach, width)
+            if oh is not None and oh.desc not in known:
+                vcands.append(oh)
+                known.add(oh.desc)
+            if width > VALUE_SET_MAX_WIDTH:
+                bc = _constant_bit_candidate(rtl, v.name, reach, width)
+                if bc is not None and bc.desc not in known:
+                    vcands.append(bc)
+                    known.add(bc.desc)
+        # the most restrictive first: few reachable values out of many
+        vcands.sort(key=lambda c: (len(values.get(c.reg) or ()), widths[c.reg]))
+        const1.sort(key=lambda c: c.desc)
+        cands += vcands[:MAX_VALUE_CANDIDATES]
+        cands += const1[:MAX_ONE_BIT_CANDIDATES]
+
+    # 3. Register bit equalities (merged duplicate registers), one per bit that
+    # `abs` does not read, against a bit it does.
+    eqs: list[Candidate] = []
     for v in rtl.states:
         dom = _domain(rtl, v.name)
         for k in range(v.width):
@@ -738,28 +931,82 @@ def invariant_candidates(rtl: Model, matches: list[FlopMatch], tra: Traces
                     return f"({x} {'!=' if inverted else '=='} {y})"
 
                 desc = f"{a[0]}[{a[1]}] {'!=' if inverted else '=='} {b[0]}[{b[1]}]"
-                cands.append((desc, text, me == b[0].rsplit(".", 1)[-1]))
+                eqs.append(Candidate(desc, text, me == b[0].rsplit(".", 1)[-1],
+                                     "equality", v.name))
     # duplicate instance scopes first (the same leaf name), then register order
-    cands.sort(key=lambda c: not c[2])
-    return [(d, t) for d, t, _same in cands[:MAX_INVARIANT_CANDIDATES]]
+    eqs.sort(key=lambda c: not c.same_scope)
+    cands += eqs[:MAX_INVARIANT_CANDIDATES]
+    return cands
+
+
+def _rich_values(rtl: Model, design: Design | None, workdir,
+                 cache: dict) -> dict[str, set[int]] | None:
+    """Reachable values of every RTL register over several long, seeded runs.
+
+    The first signature run has one seed and `SIG_CYCLES`; value sets need to see
+    rare states (a walking-zero register visits nine values), so this runs
+    `VALUE_SET_RUNS` long segments in one Lean execution. The result is only
+    used to propose candidates: a value the run missed makes the candidate fail
+    Houdini, never the proof."""
+    if "values" in cache:
+        return cache["values"]
+    if design is None or cache.get("traces") is None:
+        return None
+    from asiclib import difftest
+    with tempfile.TemporaryDirectory(prefix="asiclib-values-") as tmp:
+        work = Path(workdir).resolve() / "values" if workdir else Path(tmp)
+        work.mkdir(parents=True, exist_ok=True)
+        rows: list[list[int]] = []
+        for seed in range(1, VALUE_SET_RUNS + 1):
+            rows += difftest.stimulus(rtl, VALUE_SET_CYCLES, seed, design.reset,
+                                      design.reset_active_low)
+        trace = difftest.state_trace(rtl, rows, work)
+    # every printed state lies on a run from `init`, so every one is reachable
+    values = {v.name: {int(row[v.name], 2) for row in trace} for v in rtl.states}
+    cache["values"] = values
+    return values
 
 
 def _error_lines(text: str) -> set[int]:
     return {int(m.group(1)) for m in re.finditer(r":(\d+):\d+: error", text)}
 
 
+_ASSIGN = re.compile(
+    r"^\s*s\.([A-Za-z_][A-Za-z0-9_.\[\]']*)\s*=\s*(-?\d+)#(\d+)\s*$", re.M)
+_ASSIGN_BOOL = re.compile(
+    r"^\s*s\.([A-Za-z_][A-Za-z0-9_.\[\]']*)\s*=\s*(true|false)\s*$", re.M)
+
+
+def counterexamples(text: str) -> dict[str, tuple[int, int]]:
+    """The RTL-state assignments in a `bv_decide` counterexample:
+    `s.part1.st = 7#3` -> `{"part1.st": (7, 3)}`. Inputs are ignored."""
+    out: dict[str, tuple[int, int]] = {}
+    for m in _ASSIGN.finditer(text):
+        width = int(m.group(3))
+        out[m.group(1)] = (int(m.group(2)) % (1 << width), width)
+    for m in _ASSIGN_BOOL.finditer(text):
+        out.setdefault(m.group(1), (1 if m.group(2) == "true" else 0, 1))
+    return out
+
+
 def _houdini(rtl: Model, rns: str, model_text: str, rdefs: list[str],
-             cands: list[tuple[str, "Callable[[str], str]"]], workdir, ns: str,
-             timeout: float = 7200) -> str | None:
-    """Greedy Houdini, with Lean as the oracle: assume the conjunction of all
-    remaining candidates, prove each one's step (and its value at `init`)
-    separately, drop the ones that fail, repeat. A candidate is only removed
-    because Lean rejected it; the survivors are then proved again as
-    `inv_init`/`inv_step` in the emitted file."""
+             cands: list[Candidate], workdir, ns: str,
+             timeout: float = 7200, base: list[Candidate] = ()) -> tuple[str | None, list[Candidate]]:
+    """Greedy Houdini, with Lean as the oracle: assume the conjunction of the
+    kept candidates and all remaining ones, prove each remaining candidate's
+    step (and its value at `init`) separately, drop the ones that fail, repeat.
+    A candidate is only removed because Lean rejected it.
+
+    `base` are candidates already kept by an earlier round. They stay in the
+    assumption (so the invariant only grows across rounds: a step lemma is
+    easier under more assumptions) and their init/step obligations are re-proved
+    in the emitted file, which is the final authority."""
     from asiclib import tools
-    if not cands:
-        return None
+    base = list(base)
     alive = list(cands)
+    base_text = _conjunction(base) if base else None
+    if not alive:
+        return base_text, []
     if workdir:
         work = Path(workdir).resolve() / "invariant"
         work.mkdir(parents=True, exist_ok=True)
@@ -772,23 +1019,23 @@ def _houdini(rtl: Model, rns: str, model_text: str, rdefs: list[str],
             imports.append(line)
     body = [line for line in model_text.splitlines() if not line.startswith("import ")]
     unfold = ", ".join(["inv"] + rdefs)
-    for _round in range(len(cands) + 1):
-        conj = " &&\n    ".join(t("s") for _, t in alive)
-        lines = ["/- asiclib: greedy Houdini over candidate register equalities. Do not edit. -/"]
+    for _round in range(len(cands) + 2):
+        conj = _conjunction(base + alive)
+        lines = ["/- asiclib: greedy Houdini over reachable-state candidates. Do not edit. -/"]
         lines += imports + ["import ASIClib.Invariant", ""]
         lines += ["set_option autoImplicit false", "set_option maxRecDepth 100000",
                   "set_option maxHeartbeats 0", "set_option linter.all false", ""]
         lines += body
         lines += [f"namespace {ns}.Houdini", "", f"open ASIClib {rns}", "",
-                  "/-- The candidates still assumed: a conjunction of Bool equalities. -/",
+                  "/-- The candidates still assumed: a conjunction of Bool constraints. -/",
                   f"def inv (s : {rns}.State) : Bool :=", f"  {conj}", ""]
         lines += ["theorem inv_init : inv " + rns + ".init = true := by",
                   f"  model_reduce [{unfold}, {rns}.init]", "  inv_decide", ""]
-        for k, (_desc, text) in enumerate(alive):
-            lines += [f"theorem conj{k}_init : {text(f'{rns}.init')} = true := by",
+        for k, cand in enumerate(alive):
+            lines += [f"theorem conj{k}_init : {cand.text(f'{rns}.init')} = true := by",
                       f"  model_reduce [{unfold}, {rns}.init]", "  inv_decide", ""]
             lines += [f"theorem conj{k}_step (s : {rns}.State) (i : {rns}.Input) :",
-                      f"    inv s = true → {text(f'({rns}.next s i)')} = true := by",
+                      f"    inv s = true → {cand.text(f'({rns}.next s i)')} = true := by",
                       f"  model_reduce [{unfold}]", "  inv_decide", ""]
         lines += [f"end {ns}.Houdini", ""]
         text = "\n".join(lines)
@@ -805,18 +1052,278 @@ def _houdini(rtl: Model, rns: str, model_text: str, rdefs: list[str],
         try:
             res = tools.run([tools.require("lake"), "env", "lean", src], tools.lean_root(),
                             timeout=timeout)
-        except Exception:  # a timeout: no invariant, the main proof reports the failure
-            return None
+        except Exception:  # a timeout: keep the previous round's invariant
+            return base_text, []
         if res.returncode == 0 and "error" not in res.stdout:
-            return conj
+            return conj, alive
         errors = _error_lines(res.stdout)
         bad = {k for k, rs in blocks.items() for a, b in rs for ln in errors if a <= ln <= b}
         if not bad:
-            return None  # failure outside a candidate (parse error, unknown name)
+            return base_text, []  # failure outside a candidate (parse error, unknown name)
         alive = [c for k, c in enumerate(alive) if k not in bad]
         if not alive:
-            return None
-    return None
+            return base_text, []
+    return base_text, alive
+
+
+def _group_chunks(matches: list[FlopMatch]) -> list[tuple[int, list[FlopMatch]]]:
+    """The same groups the emitted proof proves its step lemmas in."""
+    from asiclib.cuts import GROUP, GROUP_ABOVE
+    group = GROUP if len(matches) > GROUP_ABOVE else 1
+    return [(g0 // group, matches[g0:g0 + group]) for g0 in range(0, len(matches), group)]
+
+
+def _probe_header(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
+                  prelude: list[str], inv_body: str, rns: str, gns: str,
+                  probe_ns: str) -> list[str]:
+    """One self-contained Lean file's prefix: both models, the state map and the
+    candidate invariant. A group lemma is appended per file, so an iteration is
+    one group's proof, not the 10 MB bundle."""
+    imports: list[str] = []
+    body: list[str] = []
+    for text in (rtext, gtext):
+        for line in text.splitlines():
+            if line.startswith("import "):
+                if line not in imports:
+                    imports.append(line)
+            else:
+                body.append(line)
+    lines = ["/- asiclib: per-group reachable-state step probe. Do not edit. -/"]
+    lines += imports + ["import ASIClib.Equiv", ""]
+    lines += ["set_option autoImplicit false", "set_option maxRecDepth 100000",
+              "set_option maxHeartbeats 0", "set_option linter.all false", ""]
+    lines += body
+    lines += [f"namespace {probe_ns}", "", "open ASIClib", ""]
+    lines += list(prelude)
+    lines += [f"def abs (s : {rns}.State) : {gns}.State :=",
+              emit_lean._record([(m.field, _expr(rtl, m)) for m in matches], f"{gns}.State"), ""]
+    lines += [f"def inv (s : {rns}.State) : Bool :=", f"  {inv_body}", ""]
+    return lines
+
+
+def _probe_lemma(chunk: list[FlopMatch], index: int, rns: str, gns: str,
+                 unfold: str) -> list[str]:
+    """The step lemma `emit_map_equiv` writes for this group, under `inv`."""
+    eqs = [f"(abs ({rns}.next s i)).{m.path} = ({gns}.next (abs s) i).{m.path}"
+           for m in chunk]
+    pre = "inv s = true → "
+    closer = "first | with_reducible rfl | ((try cells_simp); bv_decide) | (congr 1 <;> cone_eq)"
+    if len(chunk) == 1:
+        return [f"theorem probe{index} (s : {rns}.State) (i : {gns}.Input) :",
+                f"    {pre}{eqs[0]} := by", f"  model_reduce [{unfold}]", "  intro h",
+                f"  {closer}", ""]
+    return [f"theorem probe{index} (s : {rns}.State) (i : {gns}.Input) :",
+            f"    {pre}" + " ∧\n    ".join(eqs) + " := by", f"  model_reduce [{unfold}]",
+            "  intro h", "  refine ⟨" + ", ".join("?_" for _ in chunk) + "⟩",
+            f"  all_goals {closer}", ""]
+
+
+def _probe_steps(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
+                 rdefs: list[str], gdefs: list[str], prelude: list[str],
+                 unfold_extra: tuple[str, ...], inv_body: str, rns: str, gns: str,
+                 ns: str, workdir, timeout: float = 7200) -> tuple[list[str], dict, list[str]]:
+    """Prove the map's step lemmas, one small Lean file per group, under `inv`.
+
+    Returns `(failing group files, counterexample assignments, report lines)`.
+    `bv_decide`'s counterexamples are real for the lemma as stated; the caller
+    turns the ones that name an unseen register value into new candidates."""
+    from asiclib import tools
+    if workdir:
+        work = Path(workdir).resolve() / "invariant"
+        work.mkdir(parents=True, exist_ok=True)
+    else:
+        work = Path(tempfile.mkdtemp(prefix="asiclib-probe-"))
+    probe_ns = f"{rns}.Probe"
+    # decoder/probe defs live in this file's own namespace, not `ns`
+    extra = [f"{probe_ns}.{n[len(ns) + 1:]}" if n.startswith(ns + ".") else n
+             for n in unfold_extra]
+    unfold = ", ".join(["abs", "inv"] + list(rdefs) + list(gdefs) + extra)
+    header = _probe_header(rtl, matches, rtext, gtext, prelude, inv_body, rns, gns, probe_ns)
+    chunks = _group_chunks(matches)
+    skipped = max(0, len(chunks) - MAX_PROBE_GROUPS)
+    if skipped:
+        chunks = chunks[:MAX_PROBE_GROUPS]
+    files: list[Path] = []
+    for index, chunk in chunks:
+        src = work / f"Probe{index}.lean"
+        src.write_text("\n".join(header + _probe_lemma(chunk, index, rns, gns, unfold)
+                                 + [f"end {probe_ns}", ""]), encoding="utf-8")
+        files.append(src)
+    lake = tools.require("lake")
+
+    def one(src: Path):
+        try:
+            return src, tools.run([lake, "env", "lean", src], tools.lean_root(),
+                                  timeout=min(timeout, PROBE_TIMEOUT))
+        except Exception as exc:  # a timeout is a failed probe, never a proof
+            return src, exc
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, PROBE_WORKERS)) as pool:
+        results = list(pool.map(one, files))
+    failing, cex, report = [], {}, []
+    if skipped:
+        report.append(f"probed the first {MAX_PROBE_GROUPS} groups; {skipped} not probed this round")
+    for src, res in results:
+        if isinstance(res, Exception):
+            failing.append(src.name)
+            report.append(f"{src.name}: probe failed: {res}")
+            continue
+        if res.returncode == 0 and "error" not in res.stdout:
+            continue
+        failing.append(src.name)
+        found = counterexamples(res.stdout)
+        for path, value in found.items():
+            cex.setdefault(path, value)
+        first = next((ln.strip() for ln in res.stdout.splitlines() if "error" in ln), "")
+        report.append(f"{src.name}: FAILED ({len(found)} RTL register value(s) in "
+                      f"counterexamples) {first[:160]}")
+    return failing, cex, report
+
+
+def _state_paths(rtl: Model) -> dict[str, str]:
+    return {_register_path(rtl, v.name): v.name for v in rtl.states}
+
+
+def _guidance_candidates(rtl: Model, cex: dict[str, tuple[int, int]],
+                         values: dict[str, set[int]] | None,
+                         known: set[str]) -> list[Candidate]:
+    """Value-set candidates for exactly the registers a failed step lemma's
+    counterexample assigns a value the trace never saw, and registers sharing
+    their leaf name (the other lanes of a replicated unit)."""
+    if not VALUE_SETS_ENABLED or not cex or not values:
+        return []
+    paths = _state_paths(rtl)
+    by_suffix: dict[str, list] = defaultdict(list)
+    for v in rtl.states:
+        by_suffix[v.name.rsplit("__", 1)[-1]].append(v)
+    out: list[Candidate] = []
+    seen = set(known)
+
+    def add(v, cex_value: int | None) -> None:
+        if len(out) >= MAX_GUIDED_PER_ROUND:
+            return
+        width = v.width
+        reach = values.get(v.name) or set()
+        if not reach or len(reach) >= 1 << width:
+            return
+        if cex_value is not None and cex_value in reach:
+            return  # a reachable counterexample: a value set cannot rule it out
+        new: list[Candidate] = []
+        if width <= VALUE_SET_GUIDED_WIDTH and len(reach) <= VALUE_SET_MAX_CARD:
+            new.append(_valueset_candidate(rtl, v.name, reach, width, "value"))
+        if width > VALUE_SET_MAX_WIDTH:
+            bc = _constant_bit_candidate(rtl, v.name, reach, width)
+            if bc is not None:
+                new.append(bc)
+        for c in new:
+            if c.desc not in seen and len(out) < MAX_GUIDED_PER_ROUND:
+                seen.add(c.desc)
+                out.append(c)
+
+    for path, (value, _width) in cex.items():
+        reg = paths.get(path)
+        if reg is None:
+            continue
+        add(next(v for v in rtl.states if v.name == reg), value)
+        for v in by_suffix.get(reg.rsplit("__", 1)[-1], []):
+            if v.name != reg:
+                add(v, None)
+    return out
+
+
+def _needs_guidance(rtl: Model, values: dict[str, set[int]] | None) -> bool:
+    """Whether there is a register whose reachable set is proper but too wide
+    for a proactive candidate (9..`VALUE_SET_GUIDED_WIDTH` bits). Then the
+    step-lemma probes are worth running even with no candidate yet."""
+    if not values:
+        return False
+    for v in rtl.states:
+        if VALUE_SET_MAX_WIDTH < v.width <= VALUE_SET_GUIDED_WIDTH:
+            reach = values.get(v.name) or set()
+            if 0 < len(reach) < 1 << v.width:
+                return True
+    return False
+
+
+def _search_invariant(rtl: Model, matches: list[FlopMatch], tra: Traces,
+                      values: dict[str, set[int]] | None, rtext: str, gtext: str,
+                      rdefs: list[str], gdefs: list[str], prelude: list[str],
+                      unfold_extra: tuple[str, ...], rns: str, gns: str, ns: str,
+                      workdir, steps: bool, timeout: float = 7200
+                      ) -> tuple[str | None, list[str]]:
+    """Propose, Houdini-filter, then *probe the actual step lemmas* and feed
+    their counterexamples back as value-set candidates. Bounded by
+    `MAX_SEARCH_ROUNDS`; every candidate is still Lean-proved."""
+    cands = invariant_candidates(rtl, matches, tra, values)
+    base: list[Candidate] = []
+    tested: set[str] = set()
+    report: list[str] = []
+    inv_body: str | None = None
+    if steps and not cands and not (PROBE_EMPTY or _needs_guidance(rtl, values)):
+        return None, report
+    for rnd in range(MAX_SEARCH_ROUNDS + 1):
+        fresh = [c for c in cands if c.desc not in tested]
+        if fresh:
+            inv_body, alive = _houdini(rtl, rns, rtext, rdefs, fresh, workdir, ns,
+                                       timeout=timeout, base=base)
+            tested |= {c.desc for c in fresh}
+            base += [c for c in alive if c.desc not in {b.desc for b in base}]
+            report.append(f"round {rnd}: {len(fresh)} candidate(s) on the RTL model, "
+                          f"{len(alive)} kept; invariant now {len(base)} constraint(s)")
+        inv_body = _conjunction(base) if base else None
+        if not steps or rnd >= MAX_SEARCH_ROUNDS:
+            break
+        failing, cex, logs = _probe_steps(rtl, matches, rtext, gtext, rdefs, gdefs,
+                                          prelude, unfold_extra, inv_body or "true", rns, gns,
+                                          ns, workdir, timeout)
+        report.append(f"round {rnd}: {len(failing)} step group(s) failed; "
+                      f"{len(cex)} RTL register value(s) in counterexamples")
+        report += logs
+        if not failing:
+            break
+        new = _guidance_candidates(rtl, cex, values, tested)
+        report.append(f"round {rnd}: {len(new)} counterexample-guided candidate(s)")
+        if not new:
+            break
+        cands += new
+    return inv_body, report
+
+
+def _flop_defs(rtl: Model, matches: list[FlopMatch], rns: str,
+               ens: str) -> tuple[list[str], list[str]]:
+    """One Lean definition per flop holding a function of RTL state (a decoder
+    `R == k`, or a probed net), plus the names a proof must unfold."""
+    prelude: list[str] = []
+    unfold: list[str] = []
+    seen: set[str] = set()
+    for m in matches:
+        if m.decoder is not None:
+            if not m.defname:
+                reg, k = m.decoder
+                width = next(v.width for v in rtl.states if v.name == reg)
+                path = emit_lean.field_path(emit_lean.state_names(rtl), reg, str)
+                m.defname = f"dec_{len(seen)}"
+                prelude += [f"/-- The decoder `{reg} == {k}`: a one-hot flop left by an FSM "
+                            f"re-encoding. -/",
+                            f"def {m.defname} (s : {rns}.State) : BitVec 1 :=",
+                            f"  (ASIClib.Cells.ofBool 1 (s.{path} == {k}#{width}))", ""]
+                unfold += [f"{ens}.{m.defname}"]
+            seen.add(m.defname)
+            continue
+        if not m.defname or m.net is None or m.defname in seen:
+            continue
+        seen.add(m.defname)
+        lines, defs = emit_lean.probe_def(rtl, m.defname, Ref(m.net[0], m.net[1]), m.net[2],
+                                          state_ty=f"{rns}.State")
+        prelude += lines
+        unfold += [f"{ens}.{d}" for d in defs]
+    return prelude, unfold
+
+
+def _abs_lines(rtl: Model, matches: list[FlopMatch], rns: str, gns: str) -> list[str]:
+    return [f"def abs (s : {rns}.State) : {gns}.State :=",
+            emit_lean._record([(m.field, _expr(rtl, m)) for m in matches], f"{gns}.State"), ""]
 
 
 def build_pair(design: Design, name: str | None = None, workdir=None):
@@ -834,8 +1341,12 @@ def build_pair(design: Design, name: str | None = None, workdir=None):
 def generate(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist, rns: str,
              manifest_name: str = "", rmod: str | None = None, gmod: str | None = None,
              matches: list[FlopMatch] | None = None, design: Design | None = None,
-             workdir=None, cache: dict | None = None) -> Generated:
-    """The RTL model, the netlist model and the equivalence (`rtl_eq_netlist`)."""
+             workdir=None, cache: dict | None = None, search_steps: bool = False) -> Generated:
+    """The RTL model, the netlist model and the equivalence (`rtl_eq_netlist`).
+
+    `search_steps` makes the invariant search also prove the map's per-group
+    step lemmas (small Lean files) and feed their counterexamples back into the
+    value-set candidates. `prove` sets it; plain generation leaves it off."""
     gns, ens = f"{rns}.Netlist", f"{rns}.NetlistEq"
     if matches is None:
         matches = match_flops(rtl, rtl_net, gate, gate_net, design, workdir, cache)
@@ -843,46 +1354,18 @@ def generate(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist, rns: 
     rtext, rdefs = emit_lean.emit_full(rtl, rns, manifest_name)
     gtext, gdefs = emit_lean.emit_full(gate, gns, manifest_name, io_alias=rns,
                                        imports=(rmod,) if rmod else ())
-    # a flop holding a function of RTL state, or an RTL decoder: one def per
-    # flop, in the proof's namespace
-    prelude: list[str] = []
-    unfold: list[str] = []
-    seen: set[str] = set()
-    decoders = 0
-    for m in matches:
-        if m.decoder is not None:
-            if not m.defname:
-                reg, k = m.decoder
-                width = next(v.width for v in rtl.states if v.name == reg)
-                path = emit_lean.field_path(emit_lean.state_names(rtl), reg, str)
-                m.defname = f"dec_{len(seen)}"
-                prelude += [f"/-- The decoder `{reg} == {k}`: a one-hot flop left by an FSM "
-                            f"re-encoding. -/",
-                            f"def {m.defname} (s : {rns}.State) : BitVec 1 :=",
-                            f"  (ASIClib.Cells.ofBool 1 (s.{path} == {k}#{width}))", ""]
-                unfold += [f"{ens}.{m.defname}"]
-            seen.add(m.defname)
-            decoders += 1
-            continue
-        if not m.defname or m.net is None or m.defname in seen:
-            continue
-        seen.add(m.defname)
-        lines, defs = emit_lean.probe_def(rtl, m.defname, Ref(m.net[0], m.net[1]), m.net[2],
-                                          state_ty=f"{rns}.State")
-        prelude += lines
-        unfold += [f"{ens}.{d}" for d in defs]
+    prelude, unfold = _flop_defs(rtl, matches, rns, ens)
     inv_body, inv_count = None, 0
     if design is not None and cache.get("traces") is not None:
-        cands = invariant_candidates(rtl, matches, cache["traces"])
-        if cands:
-            inv_body = _houdini(rtl, rns, rtext, rdefs, cands, workdir, ens)
-            if inv_body:
-                inv_count = inv_body.count("==") + inv_body.count("!=")
-            else:
-                inv_body = None
+        values = _rich_values(rtl, design, workdir, cache)
+        inv_body, report = _search_invariant(
+            rtl, matches, cache["traces"], values, rtext, gtext, rdefs, gdefs,
+            prelude, tuple(unfold), rns, gns, ens, workdir, search_steps)
+        cache["invariant_report"] = report
+        inv_count = (inv_body.count("==") + inv_body.count("!=")) if inv_body else 0
     flipped = sum(m.inverted for m in matches)
     exprs = sum(m.defname is not None for m in matches)
-    noun = "equality" if inv_count == 1 else "equalities"
+    noun = "constraint" if inv_count == 1 else "constraints"
     inv_note = (f"; {inv_count} register {noun} hold on reachable states" if inv_body else "")
     etext = emit_map_equiv(
         gate, gns, rtl, rns, [(m.field, m.path, _expr(rtl, m), "reg") for m in matches], gdefs, rdefs,
@@ -921,7 +1404,7 @@ def prove(design: Design, workdir=None, matches: list[FlopMatch] | None = None
         return matches, ProofResult(False, len(matches), len(rtl.outputs), 0.0, msg, "rtl_eq_netlist",
                                     "flops")
     g = generate(rtl, rtl_net, gate, gate_net, f"GlCheck.{rtl.name}", matches=matches,
-                 design=design, workdir=workdir, cache=cache)
+                 design=design, workdir=workdir, cache=cache, search_steps=True)
     with tempfile.TemporaryDirectory(prefix="asiclib-gl-") as tmp:
         work = Path(workdir).resolve() if workdir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
@@ -931,5 +1414,7 @@ def prove(design: Design, workdir=None, matches: list[FlopMatch] | None = None
         result = tools.run([tools.require("lake"), "env", "lean", src], tools.lean_root(), timeout=7200)
         dt = time.monotonic() - t0
     ok = result.returncode == 0 and "error" not in result.stdout
+    report = cache.get("invariant_report") or []
+    notes = "\n".join(f"  invariant: {line}" for line in report)
     return matches, ProofResult(ok, len(matches), len(rtl.outputs), dt, result.stdout, "rtl_eq_netlist",
-                                "flops")
+                                "flops", notes=notes)

@@ -421,11 +421,14 @@ class ProofResult:
     log: str
     label: str = "composed_eq_flat"
     what: str = "registers and memories"
+    notes: str = ""      # what the proof searched for (the invariant's candidates)
 
     def render(self) -> str:
         head = (f"{self.label}: {'PROVED' if self.ok else 'FAILED'} "
                 f"({self.registers} {self.what}, {self.outputs} outputs, {self.seconds:.1f} s)")
-        return head if self.ok else head + "\n" + self.log[-4000:]
+        if self.ok:
+            return head + ("\n" + self.notes if self.notes else "")
+        return head + ("\n" + self.notes if self.notes else "") + "\n" + self.log[-4000:]
 
 
 def prove(design: Design, workdir=None, name: str | None = None) -> ProofResult:

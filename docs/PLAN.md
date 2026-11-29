@@ -364,6 +364,36 @@ The state map stays fixed; what changes is the hypothesis.
   gives `rtl_eq_netlist` from the two `init`s, and `rtl_eq_netlist_from c0
   (h : inv c0 = true)` from any invariant state. With no candidates the old
   all-states proof is emitted unchanged, so other designs' files do not move.
+- **Value-set invariants: unreachable register *values*, not just unequal
+  copies.** A real netlist's step lemma can also fail on a state where a
+  register holds a value its RTL logic never reaches, because synthesis
+  simplified the next logic using that don't-care (`u_host.st = 7` against a
+  five-state one-hot recode; a walking-zero `u_h_d`, `u_dr`, `u_ph`). The same
+  framework now proposes `R ∈ V`, a disjunction of BitVec equalities, where
+  `V` is the register's traced reachable values (`_rich_values`: several long
+  seeded runs, not just the matching run) when it is a proper subset of the
+  width's values and small enough to spell out (`VALUE_SET_MAX_WIDTH` 8,
+  `VALUE_SET_MAX_CARD` 24, both env-overridable). The structural shapes are
+  proposed too: the values a register's netlist decoders cover (an FSM recode),
+  their union with the traced values (a one-hot recode can implement a state
+  implicitly, so each observation alone can miss a reachable value),
+  at-most-one/one-hot sets for wider rings, and one constant-bit subcube per
+  wide register (unused high bits). They join the copy equalities in the same
+  Houdini loop, so a wrong value set is dropped, never trusted.
+- **Counterexample-guided search, in small Lean files.** A candidate value set
+  can only come from a trace; if the real obstruction is a value the trace
+  missed, the search reads it from `bv_decide` itself. When the surviving
+  invariant is known, `_search_invariant` proves the map's per-group step
+  lemmas (`_probe_steps`) in one self-contained Lean file per group, under
+  `inv s = true`, instead of re-running the 10 MB Metronome bundle. A failing
+  group's counterexample (`s.part1.u_host_st = 7#3`) is parsed, mapped back to
+  the RTL register, and — when the assigned value is not in the trace — turned
+  into a value-set candidate for that register and its same-named lanes. Kept
+  candidates are monotone across rounds (`base` stays assumed), so only the
+  new ones go through Houdini; the loop stops at `INVARIANT_ROUNDS` (default 3)
+  or when nothing new is proposed. Every round is reported on the proof result.
+  Each probe is exactly the group lemma the emitted file will prove, so a
+  passing probe is the same proof obligation at the same cost.
 - **Decoder state maps.** When a name-matched flop fails the value trace, it
   is matched to `R == k` for the register `R` its name points at
   (`u_host.st[3]` → `u_host.st == 3`), with `k` taken from the values the
@@ -382,7 +412,17 @@ The state map stays fixed; what changes is the hypothesis.
   reset-synchroniser pair end to end (the bundle contains `def inv` and
   `BoundedRefines.ofInv`), proves a binary FSM against its one-hot recode by
   decoder maps (including an inverted power-on flop), and shows a really
-  different netlist is FAILED.
+  different netlist is FAILED. For value sets it proves a one-hot FSM whose
+  unreachable codes make the all-states lemma false (the invariant contains
+  `st ∈ {0,1,2,3,4}`), a walking-zero register against a netlist that
+  simplifies its shift with a reachable-only identity (the invariant contains
+  `h ∈ {0,0x80,...,0xFF}`), shows the same walking-zero netlist made really
+  different is FAILED, and exercises the counterexample-guided path by
+  suppressing the proactive value sets: the probe of the step lemmas reads
+  `s.st = 7#3`, adds the value set, and the run proves. A 16-bit walking-one
+  register, whose 17-value set is not proposed up front, proves the same way
+  (the `u_ph`/`u_core_ir` shape). A pure unit test covers the `bv_decide`
+  assignment parser.
 
 ## Speed budget (to measure in M1)
 
