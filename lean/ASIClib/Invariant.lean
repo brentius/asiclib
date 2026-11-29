@@ -123,4 +123,4 @@ end ASIClib
 values through the logic, so `$pmux` is unrolled too (one `if` per select bit;
 `Nat.fold` over a literal width), where an equivalence proof keeps it an atom. -/
 macro "inv_decide" : tactic =>
-  `(tactic| ((try cells_simp); (try simp only [ASIClib.Cells.pmux, Nat.fold_succ, Nat.fold_zero, cells_bv]); bv_decide))
+  `(tactic| ((try cells_simp); (try simp only [ASIClib.Cells.pmux, Nat.fold_succ, Nat.fold_zero, cells_bv, Nat.reduceLeDiff]); bv_decide))

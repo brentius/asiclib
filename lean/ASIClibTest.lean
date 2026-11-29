@@ -4,3 +4,4 @@ import ASIClibTest.UartNetlist
 import ASIClibTest.AccPairCut
 import ASIClibTest.GuardedAcc
 import ASIClibTest.Gen.RrArbiterInv
+import ASIClibTest.ShiftWidths

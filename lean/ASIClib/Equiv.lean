@@ -69,7 +69,31 @@ theorem shiftx_free (sb : Bool) (y : Nat) {n m : Nat} (a : BitVec n) (b : BitVec
     simp [BitVec.getElem_setWidth, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_setWidth]
     intro ha; have := BitVec.lt_of_getLsbD ha; omega
 
+/-- `$shift` when the output is at least as wide as `A`: the width `max y n` is
+`y` (generated widths are numerals: `cells_simp` includes the `Nat.reduceLeDiff`
+simproc, so simp's default discharger proves `n ≤ y`). Like
+`shiftx_free`, this keeps `bv_decide` from meeting `setWidth (max y n)`. -/
+theorem shift_le {s sb : Bool} {y n m : Nat} (h : n ≤ y) (a : BitVec n) (b : BitVec m) :
+    shift s sb y a b =
+      if sb && b.msb then truncF y (shlF (ext s y a) (negF b).toNat)
+      else truncF y (ext s y a >>> b.toNat) := by
+  have e : max y n = y := Nat.max_eq_left h
+  simp only [shift]
+  rw [e]
+
+/-- `$shift` when `A` is wider than the output: the width `max y n` is `n`. -/
+theorem shift_ge {s sb : Bool} {y n m : Nat} (h : y ≤ n) (a : BitVec n) (b : BitVec m) :
+    shift s sb y a b =
+      if sb && b.msb then truncF y (shlF (ext s n a) (negF b).toNat)
+      else truncF y (ext s n a >>> b.toNat) := by
+  have e : max y n = n := Nat.max_eq_right h
+  simp only [shift]
+  rw [e]
+
 end ASIClib.Cells
+
+-- `$shift` is rewritten only through these (never unfolded: that leaves `max y n`)
+attribute [cells_bv] ASIClib.Cells.shift_le ASIClib.Cells.shift_ge
 
 attribute [cells_bv] ASIClib.Cells.arst
   ASIClib.Cells.mux ASIClib.Cells.bwmux ASIClib.Cells.ext
@@ -83,7 +107,7 @@ attribute [cells_bv] ASIClib.Cells.arst
   ASIClib.Cells.reduceAnd ASIClib.Cells.reduceOr ASIClib.Cells.reduceBool
   ASIClib.Cells.logicNot ASIClib.Cells.logicAnd ASIClib.Cells.logicOr
   ASIClib.Cells.shl ASIClib.Cells.sshl ASIClib.Cells.shr ASIClib.Cells.sshr
-  ASIClib.Cells.shift ASIClib.Cells.shiftx_free ASIClib.Cells.sshrF ASIClib.Cells.shrN
+  ASIClib.Cells.shiftx_free ASIClib.Cells.sshrF ASIClib.Cells.shrN
   ASIClib.Cells.ofNatF_eq ASIClib.Cells.lit_eq ASIClib.Cells.zeroF_eq ASIClib.Cells.addF_eq
   ASIClib.Cells.subF_eq ASIClib.Cells.mulF_eq ASIClib.Cells.negF_eq ASIClib.Cells.notF_eq
   ASIClib.Cells.allOnesF_eq ASIClib.Cells.truncF_eq ASIClib.Cells.sliceF_eq
@@ -93,17 +117,17 @@ attribute [cells_bv] ASIClib.Cells.arst
   Bool.false_eq_true
 
 /-- Unfold the bit-vector-friendly `Cells` and rewrite the fast primitives to core `BitVec`. -/
-macro "cells_simp" : tactic => `(tactic| simp only [cells_bv])
+macro "cells_simp" : tactic => `(tactic| simp only [cells_bv, Nat.reduceLeDiff])
 
 /-- `cells_simp`, or nothing when there is nothing to rewrite. -/
-macro "cells_simp?" : tactic => `(tactic| try simp only [cells_bv])
+macro "cells_simp?" : tactic => `(tactic| try simp only [cells_bv, Nat.reduceLeDiff])
 
 /-- The closer for one register or output: identical cones by `rfl` (checked
 at reducible transparency, so a mismatch fails fast), otherwise `bv_decide`. -/
 macro "cone_eq" : tactic => `(tactic| first
   | with_reducible rfl
   | (cells_simp; all_goals bv_decide)
-  | (simp only [ASIClib.Cells.pmux, Nat.fold_succ, Nat.fold_zero, cells_bv]; all_goals bv_decide))
+  | (simp only [ASIClib.Cells.pmux, Nat.fold_succ, Nat.fold_zero, cells_bv, Nat.reduceLeDiff]; all_goals bv_decide))
 
 namespace ASIClib.Equiv
 
