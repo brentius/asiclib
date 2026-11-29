@@ -39,6 +39,8 @@ jobs:
         with:
           # pinned: a new pono can return different invariants (see invariant.run_checker)
           version: "2026-10-22"
+          # a pinned version is looked up in the releases API; unauthenticated, that hits the rate limit
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Install elan
         # `set -o pipefail`: a failed download must fail this step, not the next one.
         run: |
