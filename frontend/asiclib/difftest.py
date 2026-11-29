@@ -52,13 +52,18 @@ class Result:
 
 def stimulus(model: Model, cycles: int, seed: int, reset: str | None = None,
              reset_active_low: bool = True, reset_cycles: int = 2) -> list[list[int]]:
-    """Seeded random input vectors; a named reset is asserted first, then rarely."""
+    """Seeded random input vectors; a named reset is asserted first, then rarely.
+    In a multi-clock model every clock ticks during the reset cycles, then each
+    `tick_<clk>` is free."""
     rng = random.Random(seed)
+    ticks = set(model.tick_fields.values())
     rows = []
     for n in range(cycles):
         row = []
         for sig in model.inputs:
-            if sig.origin == reset and sig.width == 1:
+            if sig.name in ticks:
+                row.append(1 if n < reset_cycles else rng.getrandbits(1))
+            elif sig.origin == reset and sig.width == 1:
                 active = n < reset_cycles or rng.random() < 0.02
                 row.append(int(active != reset_active_low))
             else:
@@ -140,6 +145,8 @@ def run_lean(model: Model, rows: list[list[int]], work: Path, timeout: float = 9
 
 
 def testbench(model: Model, rows: list[list[int]], top: str) -> str:
+    if model.tick_fields:
+        return _testbench_multi(model, rows, top)
     ins = [s for s in model.inputs]
     outs = [s for s, _ in model.outputs]
     decl = [f"  reg [{s.width - 1}:0] {s.origin};" for s in ins]
@@ -163,6 +170,42 @@ def testbench(model: Model, rows: list[list[int]], top: str) -> str:
         lines.append(show)
         # idle edge at 10n+7, active edge at 10(n+1): exactly one active edge per cycle
         lines += [f"    #2 {clk} = {idle};", f"    #3 {clk} = {active};"] if clk else ["    #5;"]
+    lines += ["    $finish;", "  end", "endmodule", ""]
+    return "\n".join(lines)
+
+
+def _testbench_multi(model: Model, rows: list[list[int]], top: str) -> str:
+    """Multi-clock testbench: per model step, raise exactly the clocks whose
+    `tick_<clk>` input is true together, then lower them, so the simulator sees
+    the same edges (in the same order of instants) as the model."""
+    tick_cols = {s.name: k for k, s in enumerate(model.inputs)}
+    ticks = {name: tick_cols[field] for name, field in model.tick_fields.items()}
+    clocks = list(model.clocks)
+    tick_fields = set(model.tick_fields.values())
+    ins = [s for s in model.inputs if s.name not in tick_fields]
+    outs = [s for s, _ in model.outputs]
+    decl = [f"  reg [{s.width - 1}:0] {s.origin};" for s in ins]
+    decl += [f"  reg {c};" for c in clocks]
+    decl += [f"  wire [{s.width - 1}:0] {s.origin};" for s in outs]
+    conns = [f".{s.origin}({s.origin})" for s in ins + outs]
+    conns += [f".{c}({c})" for c in clocks]
+    fmt = " ".join("%b" for _ in outs)
+    args = ", ".join(s.origin for s in outs)
+    show = f"    #4 $display(\"@out {fmt}\", {args});" if outs else "    #4 $display(\"@out\");"
+    lines = ["`timescale 1ns/1ns", "module asiclib_tb;"] + decl + [
+        f"  {top} dut ({', '.join(conns)});",
+        "  initial begin"]
+    lines += [f"    {c} = 0;" for c in clocks]
+    for row in rows:
+        lines.append("    #1 " + " ".join(f"{s.origin} = {s.width}'d{row[tick_cols[s.name]]};" for s in ins))
+        lines.append(show)
+        active = [c for c in clocks if row[ticks[c]] & 1]
+        if active:
+            lines.append("    #1 " + " ".join(f"{c} = 1;" for c in active))
+            lines.append("    #1 " + " ".join(f"{c} = 0;" for c in active))
+            lines.append("    #3;")
+        else:
+            lines.append("    #5;")
     lines += ["    $finish;", "  end", "endmodule", ""]
     return "\n".join(lines)
 

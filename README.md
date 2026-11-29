@@ -3,7 +3,8 @@
 Certified verification for **any** RTL design, with no formal spec required.
 
 ASIClib turns a Yosys-elaborated netlist into an exact Lean model of the design
-(state, inputs, outputs, one clock step). It then proves things about that model
+(state, inputs, outputs, one step at a time — one clock edge, or any subset of
+several clock edges). It then proves things about that model
 in Lean, where the Lean kernel checks every result. Untrusted engines (SAT
 solvers, model checkers, compiled checkers) do the searching. Lean only checks
 what they produce, so the trusted base stays small: the cell semantics, the
@@ -22,11 +23,12 @@ takes intent from wherever that intent already lives:
 
 ## Status
 
-**M0 (skeleton), M1 (emitter), M2 (cell semantics + differential tests) M3 (cuts, with a proof that the composed model equals the flat one) M4 (invariant certificates for embedded assertions, contracts between cuts) and M5 (RTL ≡ gate-level netlist on Liberty cells) are done. M6 has clock gates, latches on gated clocks and design views. In M7, the ns_mu accelerator core (10k registers) has its synthesis view proved equal to its simulation view, and a real-data difftest found a silent Yosys front-end bug in its RTL ([clients/ns_mu](clients/ns_mu/README.md)); Metronome v4.0, with its 2,112-latch configuration bank, is modelled and difftested ([clients/metronome](clients/metronome/README.md)).** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
+**M0 (skeleton), M1 (emitter), M2 (cell semantics + differential tests) M3 (cuts, with a proof that the composed model equals the flat one) M4 (invariant certificates for embedded assertions, contracts between cuts) and M5 (RTL ≡ gate-level netlist on Liberty cells) are done. M6 has clock gates, latches on gated clocks, design views and multiple clock domains. In M7, the ns_mu accelerator core (10k registers) has its synthesis view proved equal to its simulation view, and a real-data difftest found a silent Yosys front-end bug in its RTL ([clients/ns_mu](clients/ns_mu/README.md)); Metronome v4.0, with its 2,112-latch configuration bank, is modelled and difftested ([clients/metronome](clients/metronome/README.md)).** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
 
 - **Lean library** (`lean/ASIClib/`). Built and kernel-checked. The generic
   theorems use only `propext` and `Quot.sound`.
-  - `Machine`: any single-clock synchronous design, with trace lemmas.
+  - `Machine`: any synchronous design, with one model step per instant (several
+    clocks via their `tick_<clk>` inputs), plus trace lemmas.
   - `Protocol`: a sound bounded protocol checker.
   - `Scenario`: a directed test becomes a theorem over every value of its data,
     about the model the check ran on.

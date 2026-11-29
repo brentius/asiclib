@@ -62,7 +62,8 @@ defines = { WIDTH = "8" }
 synthesis = true                # define SYNTHESIS (default); false = the simulation view
 
 [clock]
-port = "clk"                    # inferred when there is exactly one
+port = "clk"                    # one clock: optional, inferred when there is exactly one
+# ports = ["clk_a", "clk_b"]    # several independent clock domains
 
 [reset]
 port = "rst_n"
@@ -85,6 +86,7 @@ top = "counter"                 # default [design] top
 [interfaces.m_axis]             # one table per interface; see section 3
 protocol = "valid_ready"
 role = "source"
+clock = "clk_b"                 # optional; default: the only/first [clock] port
 valid = "m_valid"
 ready = "m_ready"
 data = ["m_data", "m_last"]
@@ -123,14 +125,42 @@ the rules as `assert`/`assume`. That module goes through the same flow as
 embedded assertions. The design's own top-level `assume`s stay premises; the
 assertions of its submodules stay obligations.
 
+An interface samples on one clock. `clock = "clk_b"` names it; when omitted the
+design's only clock is used, or the first of `[clock] ports`. The interface's
+history registers and its reset-armed "live" flag live in that domain, so an
+interface on another clock is monitored by its own edges.
+
 Liveness ("ready eventually rises") is not a safety property and is not
 checked.
 
 ## 4. The model and its semantics
 
-- **One clock domain**, one model step per active edge. Gated clocks (declared
-  clock gates, or latches enabled by them) are modelled on the root clock with
-  an enable.
+- **Clock domains.** A design with one clock (the default, inferred when exactly
+  one net clocks every register and memory port) has one model step per active
+  edge. Several independent clocks are declared with
+  `[clock] ports = ["clk_a", "clk_b"]`; `[clock] port = "clk"` keeps working for
+  one, and is inferred when there is exactly one. Every flip-flop and every
+  memory port must be clocked, directly or through a declared clock gate or
+  clock-gate latch, by a declared clock. Anything else is rejected with an
+  error that names the flip-flop and the undeclared clock net.
+- **One step, any subset of the clocks.** With several clocks, one model step is
+  one instant at which any subset of the clocks has a rising edge. Each clock
+  gets one free 1-bit input `tick_<clk>` in `Input`, so every theorem quantifies
+  over it. A register of domain k takes its next value when `tick_k` is true and
+  holds it otherwise; combinational logic reads the state before the edges.
+  Arbitrary interleavings and frequency ratios are therefore covered, which is
+  sound for safety. A single-clock design keeps exactly the old model: no tick
+  input, one edge per step, so existing generated files do not change.
+- **No clock relationship is assumed.** Ratios and phase are not modelled. A
+  property that only holds under a ratio must assert it as an `assume` on the
+  tick inputs, for example `assume (tick_clk_a == tick_clk_b)` in a formal
+  wrapper (`[clock] related` is out of scope). Without such an assumption the
+  property is checked against every interleaving, and one that needs the ratio
+  is REFUTED.
+- **Clock gates** stay per domain: a gated clock is its declared root clock with
+  an enable, so a flip-flop on it takes D on a tick of the root clock exactly
+  when the gate's enable was high. A latch on a gated clock is a register in the
+  gate's root domain for the same reason.
 - **Initial state**: `init` gives each register its Verilog initial value, or
   zero when it has none. Proofs from `init` therefore speak about this power-on
   state. Properties meant to hold "after reset" must say so; interface rules
@@ -139,11 +169,20 @@ checked.
   model. A theorem quantified over all inputs is quantified over them too.
   An x-choice that comes from an undefined case (for example several `$pmux`
   selects at once) is fixed to what Yosys's own techmap computes.
-- **Asynchronous reset** is sampled with the inputs. While it is asserted, a
-  register reads as its reset value.
-- **The reset step** fixes the declared reset input to its active value in
-  each of `[check] reset_cycles` cycles and proves, from any initial state,
-  which register bits end at a constant; other inputs and registers stay free.
+- **Asynchronous reset** is sampled with the inputs, per flip-flop. While it is
+  asserted, a register reads as its reset value; the next step keeps that value,
+  because an asserted asynchronous reset dominates the tick. (A synchronous
+  reset needs its clock's tick, as in the RTL.)
+- **The reset step** fixes the declared reset input to its active value in each
+  of `[check] reset_cycles` cycles and proves which register bits end at a
+  constant; `asiclib` reports the others. Ticks are free inputs, exactly as in
+  the model: an asynchronously reset register still reaches its reset value,
+  while a register that only resets on its clock may not be proved constant
+  within the bound. Other inputs and registers stay free.
+- **Difftest** drives every clock according to the tick inputs: per model step
+  it raises exactly the chosen clocks together, then lowers them, so iverilog
+  sees the same sequence of instants as the model, and compares outputs as
+  usual.
 
 ## 5. The trusted base
 

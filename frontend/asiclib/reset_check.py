@@ -8,7 +8,10 @@ in Lean.
 
 1. **Analysis** (untrusted): constant propagation over the model IR. The reset
    input is fixed to its active value, the other inputs and every register are
-   free, and each register's next-state cone is evaluated. Registers whose
+   free, and each register's next-state cone is evaluated. In a multi-clock
+   model the `tick_<clk>` inputs are free too: an asynchronous reset dominates
+   the tick, so its registers still become constant, while a register that only
+   resets on its clock may stay free. Registers whose
    value is known become constants for the next cycle, so the analysis can be
    iterated: after `k` cycles, a register fed only by already-reset registers
    is constant too (a pipeline stage behind an unreset first stage, say).

@@ -58,6 +58,7 @@ class Interface:
     protocol: str
     role: str
     signals: dict[str, list[str]] = field(default_factory=dict)  # key -> port names
+    clock: str | None = None  # the domain the monitor samples this interface on
 
     def one(self, key: str) -> str:
         return self.signals[key][0]
@@ -77,9 +78,12 @@ def parse(path, raw: dict) -> list[Interface]:
         role = spec.get("role")
         if role not in roles:
             raise ASIClibError(f"{where}: role must be one of {sorted(roles)}, not {role!r}")
-        unknown = set(spec) - {"protocol", "role", *keys}
+        unknown = set(spec) - {"protocol", "role", "clock", *keys}
         if unknown:
             raise ASIClibError(f"{where}: unknown keys {sorted(unknown)}")
+        clock = spec.get("clock")
+        if clock is not None and (not isinstance(clock, str) or not clock):
+            raise ASIClibError(f"{where}: `clock` is one port name")
         signals = {}
         for key in keys:
             if key not in spec:
@@ -90,12 +94,18 @@ def parse(path, raw: dict) -> list[Interface]:
                 raise ASIClibError(f"{where}: `{key}` is one port")
             if not signals[key]:
                 raise ASIClibError(f"{where}: `{key}` is empty")
-        out.append(Interface(str(name), proto, role, signals))
+        out.append(Interface(str(name), proto, role, signals, clock))
     return out
 
 
 def _check_ports(itf: Interface, netlist: Netlist) -> None:
     ports = netlist.top_module.ports
+    if itf.clock is not None:
+        port = ports.get(itf.clock)
+        if port is None:
+            raise ASIClibError(f"interface {itf.name}: clock {itf.clock!r} is not a port of {netlist.top}")
+        if port.direction != "input" or port.width != 1:
+            raise ASIClibError(f"interface {itf.name}: clock {itf.clock!r} is not a 1-bit input")
     _, roles = PROTOCOLS[itf.protocol]
     driven = roles[itf.role]
     for key, names in itf.signals.items():
@@ -112,7 +122,8 @@ def _check_ports(itf: Interface, netlist: Netlist) -> None:
             raise ASIClibError(f"interface {itf.name}: {key} port {names[0]!r} is not one bit")
 
 
-def _rules(itf: Interface, ports) -> tuple[list[str], list[tuple[str, str]]]:
+def _rules(itf: Interface, ports, clock: str = "asiclib_clk", live: str = "asiclib_live",
+           live_q: str = "asiclib_live_q") -> tuple[list[str], list[tuple[str, str]]]:
     """Monitor declarations, and (`assert`|`assume`, condition) rules."""
     n = itf.name
     _, roles = PROTOCOLS[itf.protocol]
@@ -124,15 +135,15 @@ def _rules(itf: Interface, ports) -> tuple[list[str], list[tuple[str, str]]]:
         data = "{" + ", ".join(itf.signals["data"]) + "}"
         w = sum(ports[p].width for p in itf.signals["data"])
         decls += [f"reg {n}_stall_q = 1'b0;", f"reg [{w - 1}:0] {n}_data_q = {w}'d0;",
-                  "always @(posedge asiclib_clk) begin",
-                  f"  {n}_stall_q <= asiclib_live && {v} && !{r};",
+                  f"always @(posedge {clock}) begin",
+                  f"  {n}_stall_q <= {live} && {v} && !{r};",
                   f"  {n}_data_q <= {data};", "end"]
-        rules.append((kind("valid"), f"!(asiclib_live && {n}_stall_q) || ({v} && {data} == {n}_data_q)"))
+        rules.append((kind("valid"), f"!({live} && {n}_stall_q) || ({v} && {data} == {n}_data_q)"))
     elif itf.protocol == "req_ack":
         q, a = itf.one("req"), itf.one("ack")
         decls += [f"reg {n}_req_q = 1'b0;", f"reg {n}_ack_q = 1'b0;",
-                  "always @(posedge asiclib_clk) begin", f"  {n}_req_q <= {q};", f"  {n}_ack_q <= {a};", "end"]
-        chk = "asiclib_live && asiclib_live_q"
+                  f"always @(posedge {clock}) begin", f"  {n}_req_q <= {q};", f"  {n}_ack_q <= {a};", "end"]
+        chk = f"{live} && {live_q}"
         rules += [(kind("req"), f"!({chk} && {n}_req_q && !{n}_ack_q) || {q}"),
                   (kind("req"), f"!({chk} && !{n}_req_q && {n}_ack_q) || !{q}"),
                   (kind("ack"), f"!({chk} && !{n}_req_q && !{n}_ack_q) || !{a}"),
@@ -152,6 +163,8 @@ def wrapper_text(design, netlist: Netlist, interfaces: list[Interface]) -> tuple
         if len(clocks) != 1:
             raise ASIClibError("interfaces need the clock: set [clock] port in design.toml")
         clock = clocks[0]
+    iface_clocks = [itf.clock or clock for itf in interfaces]
+    distinct = sorted(set(iface_clocks))
     if any(p.direction == "inout" for p in top.ports.values()):
         raise ASIClibError("interfaces: the design has inout ports")
     name = f"asiclib_if_{design.top}"
@@ -166,18 +179,42 @@ def wrapper_text(design, netlist: Netlist, interfaces: list[Interface]) -> tuple
     lines.append(");")
     conns = ", ".join(f".{p}({p})" for p in ports)
     lines.append(f"  {design.top} {DUT} ({conns});")
-    lines.append(f"  wire asiclib_clk = {clock};")
+    reset_line = None
     if design.reset:
         active = f"!{design.reset}" if design.reset_active_low else design.reset
-        lines += [f"  wire asiclib_rst = {active};", "  reg asiclib_armed = 1'b0;",
-                  "  always @(posedge asiclib_clk) if (asiclib_rst) asiclib_armed <= 1'b1;",
-                  "  wire asiclib_live = asiclib_armed && !asiclib_rst;"]
+        reset_line = f"  wire asiclib_rst = {active};"
+    if len(distinct) == 1:
+        clock = distinct[0]
+        lines.append(f"  wire asiclib_clk = {clock};")
+        if design.reset:
+            lines += [reset_line, "  reg asiclib_armed = 1'b0;",
+                      "  always @(posedge asiclib_clk) if (asiclib_rst) asiclib_armed <= 1'b1;",
+                      "  wire asiclib_live = asiclib_armed && !asiclib_rst;"]
+        else:
+            lines.append("  wire asiclib_live = 1'b1;")
+        lines += ["  reg asiclib_live_q = 1'b0;",
+                  "  always @(posedge asiclib_clk) asiclib_live_q <= asiclib_live;"]
+        monitor_clock = lambda itf: ("asiclib_clk", "asiclib_live", "asiclib_live_q")
     else:
-        lines.append("  wire asiclib_live = 1'b1;")
-    lines += ["  reg asiclib_live_q = 1'b0;", "  always @(posedge asiclib_clk) asiclib_live_q <= asiclib_live;"]
+        # Each interface's history and liveness live in its own clock domain.
+        if design.reset:
+            lines.append(reset_line)
+        for itf, itf_clock in zip(interfaces, iface_clocks):
+            n = itf.name
+            lines.append(f"  wire {n}_clk = {itf_clock};")
+            if design.reset:
+                lines += [f"  reg {n}_armed = 1'b0;",
+                          f"  always @(posedge {n}_clk) if (asiclib_rst) {n}_armed <= 1'b1;",
+                          f"  wire {n}_live = {n}_armed && !asiclib_rst;"]
+            else:
+                lines.append(f"  wire {n}_live = 1'b1;")
+            lines += [f"  reg {n}_live_q = 1'b0;",
+                      f"  always @(posedge {n}_clk) {n}_live_q <= {n}_live;"]
+        monitor_clock = lambda itf: (f"{itf.name}_clk", f"{itf.name}_live", f"{itf.name}_live_q")
     all_rules = []
     for itf in interfaces:
-        decls, rules = _rules(itf, ports)
+        clk, live, live_q = monitor_clock(itf)
+        decls, rules = _rules(itf, ports, clk, live, live_q)
         lines.append(f"  // {itf.name}: {itf.protocol}, the design is the {itf.role}")
         lines += ["  " + d for d in decls]
         all_rules += rules

@@ -93,9 +93,11 @@ class ModuleReport:
     gated_latches: Counter = field(default_factory=Counter)
 
 
-def _module_report(netlist: Netlist, module: Module, gates: dict | None = None) -> ModuleReport:
+def _module_report(netlist: Netlist, module: Module, gates: dict | None = None,
+                   declared_bits: set | None = None) -> ModuleReport:
     cells = Counter(cell.type for cell in module.cells.values())
     gates = gates or {}
+    declared_bits = declared_bits or set()
     # a gated clock is its gate's input clock, with an enable (M6)
     root = {}
     for cell in module.cells.values():
@@ -137,7 +139,7 @@ def _module_report(netlist: Netlist, module: Module, gates: dict | None = None) 
             issues.append(f"{cell.type}: {LATER[cell.type]}")
         elif kind == "unknown":
             issues.append(f"{cell.type}: unknown internal cell")
-    if len(clocks) > 1:
+    if len(clocks) > 1 and not all(len(c[0]) == 1 and c[0][0] in declared_bits for c in clocks):
         issues.append(f"{len(clocks)} clock domains (clock net, polarity); the model handles one")
     widths = lambda d: {p.name: p.width for p in module.ports.values() if p.direction == d}
     return ModuleReport(module.name, widths("input"), widths("output"), widths("inout"), cells,
@@ -213,6 +215,7 @@ def inventory(netlist: Netlist, design=None) -> Inventory:
     """Report the top module and every non-blackbox module it still instantiates.
     With `design`, its clock gates count as such (not as blackboxes)."""
     gates = design.clock_gates if design is not None else {}
+    declared = list(design.clock_ports) if design is not None else []
     seen, order = set(), []
 
     def visit(name: str) -> None:
@@ -226,7 +229,12 @@ def inventory(netlist: Netlist, design=None) -> Inventory:
                 visit(cell.type)
 
     visit(netlist.top)
-    reports = [_module_report(netlist, m, gates) for m in order if not m.blackbox]
+    top_ports = netlist.top_module.ports
+    declared_bits = {top_ports[name].bits[0] for name in declared
+                     if name in top_ports and len(top_ports[name].bits) == 1}
+    reports = [_module_report(netlist, m, gates,
+                              declared_bits if m.name == netlist.top_module.name else set())
+               for m in order if not m.blackbox]
     blackboxes = {m.name for m in order if m.blackbox} - set(gates)
     for report in reports:
         counts = Counter(t for t in report.instances.values() if t in blackboxes)

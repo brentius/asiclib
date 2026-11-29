@@ -1,0 +1,14 @@
+[design]
+name = "two_clocks"
+top = "two_clocks"
+sources = ["rtl/two_clocks.v"]
+
+# Two independent clock domains. One model step is one instant at which any
+# subset of them rises; `tick_clk_a` and `tick_clk_b` are free inputs.
+[clock]
+ports = ["clk_a", "clk_b"]
+
+# The assertion is in the clk_a domain only: it is proved for every
+# interleaving, without assuming any relation between the clock frequencies.
+[check]
+cycles = 400

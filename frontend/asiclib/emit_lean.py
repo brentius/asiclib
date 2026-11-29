@@ -396,9 +396,12 @@ def _emit_model(model: Model, optimise: bool, io_alias: str | None = None) -> tu
         out += _io_alias("Input", len(model.inputs), io_alias)
         out += _io_alias("Output", len(model.outputs), io_alias)
     else:
-        out += _struct("Input", [(s.name, f"BitVec {s.width}") for s in model.inputs],
-                       "Inputs, sampled once per cycle" +
-                       (f" (the clock `{model.clock}` is the step itself)." if model.clock else "."))
+        inputs_doc = ("Inputs, sampled once per cycle" +
+                      (f" (the clock `{model.clock}` is the step itself)." if model.clock else "."))
+        if model.tick_fields:
+            inputs_doc = ("Inputs, sampled once per cycle; `tick_<clk>` says which clocks rise in this "
+                          "step (any subset).")
+        out += _struct("Input", [(s.name, f"BitVec {s.width}") for s in model.inputs], inputs_doc)
     state_fields = [(v.name, f"BitVec {v.width}") for v in model.states] + \
                    [(m.name, f"Array (BitVec {m.width})") for m in model.memories] + \
                    [(x.name, f"{x.model.name}.State") for x in model.instances]
@@ -418,7 +421,8 @@ def _emit_model(model: Model, optimise: bool, io_alias: str | None = None) -> tu
                                         ["(s : State)", "(i : Input)"], ["s", "i"])
     out += prelude
     chunk_defs(prelude)
-    out.append("/-- One clock edge. -/")
+    out.append("/-- One clock edge. -/" if not model.tick_fields else
+               "/-- One step: each clock with `tick_<clk>` rises; the others register nothing. -/")
     out.append("def next (s : State) (i : Input) : State :=")
     defs.append("next")
     out += body
