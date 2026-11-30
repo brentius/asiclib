@@ -251,11 +251,11 @@ module axi_manager (
             arvalid <= 0; araddr <= 0; bready <= 0; rready <= 0;
         end else begin
             if (awvalid && awready) awvalid <= 0;
-            else if (!awvalid) begin awvalid <= 1; awaddr <= awaddr + 1; end
+            else if (!awvalid) begin awvalid <= 1; awaddr <= awaddr ^ 8'h80; end
             if (wvalid && wready) wvalid <= 0;
-            else if (!wvalid) begin wvalid <= 1; wdata <= wdata + 1; wstrb <= 4'b1111; end
+            else if (!wvalid) begin wvalid <= 1; wdata <= wdata ^ 8'h5a; wstrb <= 4'b1111; end
             if (arvalid && arready) arvalid <= 0;
-            else if (!arvalid) begin arvalid <= 1; araddr <= araddr + 1; end
+            else if (!arvalid) begin arvalid <= 1; araddr <= araddr ^ 8'h40; end
             bready <= 1; rready <= 1;
         end
     end
@@ -263,8 +263,8 @@ endmodule
 """
 
 AXI_MANAGER_BAD = AXI_MANAGER.replace(
-    "else if (!awvalid) begin awvalid <= 1; awaddr <= awaddr + 1; end",
-    "else if (!awvalid) begin awvalid <= 1; awaddr <= awaddr + 1; end\n"
+    "else if (!awvalid) begin awvalid <= 1; awaddr <= awaddr ^ 8'h80; end",
+    "else if (!awvalid) begin awvalid <= 1; awaddr <= awaddr ^ 8'h80; end\n"
     "            else awaddr <= awaddr + 1;")
 
 AXI = {
