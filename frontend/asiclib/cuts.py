@@ -115,6 +115,8 @@ def elaborate_both(design: Design, workdir=None) -> tuple[Netlist, Netlist]:
 
 
 def build_both(design: Design, name: str | None = None, workdir=None) -> tuple[Model, Model]:
+    if design.clock_relations:
+        raise ASIClibError("clock ratios ([clock] related) are not supported with cuts yet")
     flat_net, comp_net = elaborate_both(design, workdir)
     flat = build(flat_net, design, name)
     comp = build(comp_net, design, flat.name)

@@ -28,6 +28,10 @@ $mux $pmux $bmux $demux $bwmux $concat $slice $lut $sop
 # Registers the single-clock model handles directly.
 REGISTERS = frozenset({"$dff", "$adff"})
 
+# Level-sensitive latches (`$dlatch`, `$adlatch`): a register in the clock-event
+# model, on a gated clock or as a general transparent latch (M6).
+LATCHES = frozenset({"$dlatch", "$adlatch"})
+
 # Word-level memories (`$mem_v2`; `$mem` needs `memory_collect`).
 MEMORIES = frozenset({"$mem_v2", "$mem"})
 
@@ -37,11 +41,9 @@ $assert $assume $cover $live $fair $check
 $anyconst $anyseq $allconst $allseq $anyinit $initstate
 """.split())
 
-# Need a later milestone: latches, set/reset and load flops, global-clock flops.
+# Need a later milestone: set/reset latches, set/reset and load flops, ...
 LATER = {
-    "$dlatch": "latch (clock-event model)",
-    "$adlatch": "latch (clock-event model)",
-    "$dlatchsr": "latch (clock-event model)",
+    "$dlatchsr": "set/reset latch (clock-event model)",
     "$sr": "set/reset latch (clock-event model)",
     "$dffsr": "flop with async set and reset",
     "$dffsre": "flop with async set and reset",
@@ -61,7 +63,7 @@ GATE_PREFIX = "$_"
 def classify(kind: str) -> str:
     if kind in COMBINATIONAL:
         return "combinational"
-    if kind in REGISTERS:
+    if kind in REGISTERS or kind in LATCHES:
         return "register"
     if kind in MEMORIES:
         return "memory"
@@ -115,6 +117,11 @@ def _module_report(netlist: Netlist, module: Module, gates: dict | None = None,
         if kind == "register":
             registers += 1
             register_bits += len(cell.connections.get("Q", ()))
+            if cell.type in LATCHES:
+                # a latch on a gated clock (M6) or a general transparent latch
+                if cell.connections.get("EN") in root and cell.param("EN_POLARITY"):
+                    gated_latches[cell.type] += 1
+                continue
             clk = cell.connections.get("CLK")
             clock = (root.get(clk, clk), cell.param("CLK_POLARITY"))
             if clock not in clocks:
@@ -130,11 +137,6 @@ def _module_report(netlist: Netlist, module: Module, gates: dict | None = None,
             instances[cell.name] = cell.type
             if target is None:
                 issues.append(f"instance {cell.name} of undefined module {cell.type}")
-        elif (kind == "later" and cell.type in ("$dlatch", "$adlatch")
-              and cell.connections.get("EN") in root and cell.param("EN_POLARITY")):
-            gated_latches[cell.type] += 1   # a latch on a gated clock: a register (M6)
-            registers += 1
-            register_bits += len(cell.connections.get("Q", ()))
         elif kind == "later":
             issues.append(f"{cell.type}: {LATER[cell.type]}")
         elif kind == "unknown":

@@ -35,7 +35,8 @@ def test_classify():
     assert classify("$dff") == "register"
     assert classify("$mem_v2") == "memory"
     assert classify("$assert") == "formal"
-    assert classify("$dlatch") == "later"
+    assert classify("$dlatch") == "register"
+    assert classify("$dlatchsr") == "later"
     assert classify("$_AND_") == "gate"
     assert classify("$frobnicate") == "unknown"
     assert classify("my_module") == "instance"
@@ -95,9 +96,11 @@ def test_inventory_flags(tmp_path):
     report = inventory(elaborate(design))
     issues = " | ".join(report.issues)
     assert "2 clock domains" in issues
-    assert "$dlatch" in issues
     assert "blackbox bb x1" in issues
     assert [(words, width) for _, words, width in report.modules[0].memories] == [(4, 4)]
+    # the level-sensitive latch is modelled now: counted as a register, not flagged
+    top = report.modules[0]
+    assert top.register_bits >= 4 + 1 + 1  # q, l, and the latch bit
 
 
 @needs_yosys

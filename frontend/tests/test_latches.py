@@ -1,4 +1,5 @@
-"""Latches on gated clocks (M6), the Yosys dropped-write guard, stimulus files."""
+"""Latches (M6): on gated clocks and general level-sensitive latches, the Yosys
+dropped-write guard, stimulus files."""
 
 from __future__ import annotations
 
@@ -14,6 +15,15 @@ REPO = Path(__file__).resolve().parents[2]
 needs_tools = pytest.mark.skipif(
     any(tools.find(t) is None for t in ("yosys", "iverilog", "vvp", "lake")),
     reason="needs yosys, iverilog and lake")
+
+
+def _design(tmp_path: Path, top: str, text: str, **kw) -> config.Design:
+    src = tmp_path / f"{top}.v"
+    src.write_text(text, encoding="utf-8")
+    d = config.from_files(top, [str(src)])
+    for k, v in kw.items():
+        setattr(d, k, v)
+    return d
 
 
 @needs_tools
@@ -52,6 +62,59 @@ def test_coarsen_maps_liberty_latches():
     c = m.cells["l"]
     assert c.type == "$adlatch" and c.parameters["EN_POLARITY"] == "1"
     assert c.parameters["ARST_POLARITY"] == "0" and c.parameters["ARST_VALUE"] == "1"
+
+
+# ---------------------------------------------------------------------------
+# General level-sensitive latches (M6): an enable that is not a clock gate
+
+GEN_LATCH = "module l(input en, input d, output reg q); always @* if (en) q = d; endmodule"
+GEN_ADLATCH = ("module l(input en, input d, input rst, output reg q);"
+               " always @* if (rst) q = 1'b0; else if (en) q = d; endmodule")
+GEN_LOW = "module l(input en, input d, output reg q); always @* if (!en) q = d; endmodule"
+
+
+@needs_tools
+@pytest.mark.parametrize("text", [GEN_LATCH, GEN_ADLATCH, GEN_LOW])
+def test_general_latch_matches_iverilog(tmp_path, text):
+    """A transparent latch (both enable polarities, with and without an async
+    clear) is modelled as `en ? D : q`, difftested against iverilog."""
+    design = _design(tmp_path, "l", text)
+    model = ir.build(elaborate(design, tmp_path / "y"), design)
+    assert len(model.states) == 1
+    assert any("transparent" in a for a in model.assumptions)
+    result = difftest.difftest(design, model, 300, 3, tmp_path / "diff")
+    assert result.ok, result.render()
+
+
+@needs_tools
+def test_general_latch_fed_by_logic_is_now_supported(tmp_path):
+    """A general latch may be fed by combinational logic (unlike a gated-clock
+    latch, which must be fed straight from flip-flops)."""
+    text = ("module l(input en, input a, input b, output reg q);"
+            " wire x = a ^ b; always @* if (en) q = x; endmodule")
+    design = _design(tmp_path, "l", text)
+    model = ir.build(elaborate(design, tmp_path / "y"), design)
+    result = difftest.difftest(design, model, 300, 3, tmp_path / "diff")
+    assert result.ok, result.render()
+
+
+@needs_tools
+def test_general_latch_loop_rejected(tmp_path):
+    """A transparent latch that feeds itself is a combinational loop: rejected."""
+    text = "module l(input en, output reg q); always @* if (en) q = ~q; endmodule"
+    design = _design(tmp_path, "l", text)
+    with pytest.raises(Unsupported, match="loop"):
+        ir.build(elaborate(design, tmp_path / "y"), design)
+
+
+@needs_tools
+def test_general_latch_in_multiclock_rejected(tmp_path):
+    """A general latch's enable waveform is not known across clock domains."""
+    text = ("module l(input c1, input c2, input en, input d, output reg q, output reg r);"
+            " always @* if (en) q = d; always @(posedge c1) r <= d; endmodule")
+    design = _design(tmp_path, "l", text, clock_ports=["c1", "c2"], clock="c1")
+    with pytest.raises(Unsupported, match="multi-clock"):
+        ir.build(elaborate(design, tmp_path / "y"), design)
 
 
 DROP = """

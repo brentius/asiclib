@@ -820,6 +820,8 @@ def _houdini(rtl: Model, rns: str, model_text: str, rdefs: list[str],
 
 
 def build_pair(design: Design, name: str | None = None, workdir=None):
+    if design.clock_relations:
+        raise ASIClibError("clock ratios ([clock] related) are not supported in netlist equivalence yet")
     # memory read registers stay flip-flops, as in a netlist whose ROMs became logic
     rtl_net = elaborate(replace(design, cuts=[]), workdir, read_dff=False)
     rtl = build(rtl_net, design, name)

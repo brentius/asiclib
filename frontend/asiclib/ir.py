@@ -23,6 +23,15 @@ subset of the clocks has a rising edge. Each clock gets a free 1-bit input
 `tick_<clk>`: a register of that domain takes its next value when the tick is
 true and holds otherwise. A single-clock design keeps exactly the old model,
 with no tick input.
+
+A declared clock ratio (`[clock] related`, M6) constrains two clocks' ticks by
+an auxiliary phase counter and an assumption: the free-tick semantics stays the
+default, and a clock in no relation keeps its free tick.
+
+A level-sensitive latch (`$dlatch`/`$adlatch`) whose enable is a clock gate is
+the gated-clock register of M6 part 2; whose enable is anything else is a
+general latch: transparent while its enable is asserted (`en ? D : q`), both in
+its output and its next value.
 """
 
 from __future__ import annotations
@@ -73,6 +82,7 @@ class StateVar(Signal):
     cell: str = ""           # the netlist cell (read-port registers: `<memory cell>#rd<k>`)
     q_bits: tuple = ()       # the register's output net bits (for netlist matching)
     clock: str | None = None  # clock domain name, in a multi-clock model
+    aux: bool = False         # auxiliary state added by the model (a clock-ratio counter)
 
 
 @dataclass
@@ -535,6 +545,7 @@ class _Builder:
             self.assumptions.append(
                 "one step is one instant at which any subset of the clocks rises; `tick_<clk>` is a free "
                 "input, a register of that domain takes its next value when it is true and holds otherwise")
+        self.setup_clock_ratios()
 
         # blackbox instances: outputs become free inputs, inputs extra outputs.
         # All instances of one module share one wide field per pin (instance k
@@ -909,8 +920,8 @@ class _Builder:
         en = c.connections["EN"]
         gate = self.gates.get(en[0]) if len(en) == 1 else None
         if gate is None:
-            raise Unsupported(f"{_where(c)}: a latch whose enable is not a declared clock gate's output "
-                              f"(only latches on gated clocks are modelled: see [clock_gates])")
+            self.latch_general(c)
+            return
         if not c.param("EN_POLARITY"):
             raise Unsupported(f"{_where(c)}: a latch transparent while its gated clock is low")
         if self.edge != 1:
@@ -953,6 +964,57 @@ class _Builder:
         note = ("a latch on a gated clock is transparent in the high phase after a rising edge whose gate "
                 "enable was high and closes on the falling edge; it is modelled as a register taking the "
                 "next values of the flip-flops feeding it (inputs never reach it directly)")
+        if note not in self.assumptions:
+            self.assumptions.append(note)
+
+    def latch_general(self, c):
+        """A general level-sensitive latch (`$dlatch`/`$adlatch` whose enable is not
+        a clock gate): transparent while its enable is asserted, holding
+        otherwise. Its output reads the transparent value `en ? D : q`, and its
+        next value is the same, both read at the cycle's evaluation instant (the
+        pre-step state and current inputs, the same instant outputs are sampled).
+        For `$adlatch` the asynchronous clear dominates both. A transparent latch
+        that feeds itself through combinational logic is a loop and is rejected
+        by the topological order check."""
+        if self.multiclock:
+            raise Unsupported(f"{_where(c)}: a general level-sensitive latch (enable not a clock gate) "
+                              f"in a multi-clock design; only latches on declared clock gates are "
+                              f"modelled across domains")
+        q, width = c.connections["Q"], c.param("WIDTH")
+        origin = self.public_name(q) or c.name
+        name = self.st_names.fresh(origin)
+        var = StateVar(name, width, origin, self.init_of(q, origin), cell=c.name, q_bits=tuple(q))
+        self.states.append(var)
+        en_pol = bool(c.param("EN_POLARITY"))
+        is_arst = c.type == "$adlatch"
+        out = self.fresh_wire("ql")
+        self.drive(q, Ref("w", out), _where(c))
+
+        def fill(c=c, var=var, en_pol=en_pol, out=out, is_arst=is_arst):
+            en = self.bus(c.connections["EN"], _where(c) + " EN")
+            if not en_pol:
+                w = self.fresh_wire("en")
+                self.node(w, 1, "not", [False, 1, en], _where(c))
+                en = [Piece(1, Ref("w", w), 0)]
+            d = self.bus(c.connections["D"], _where(c) + " D")
+            if is_arst:
+                trans = self.fresh_wire("lt")
+                self.node(trans, var.width, "mux",
+                          [[Piece(var.width, Ref("s", var.name), 0)], d, en], _where(c))
+                pol = bool(c.param("ARST_POLARITY"))
+                rv = _bits_value(c.parameters["ARST_VALUE"], f"{_where(c)} ARST_VALUE", self.xsites)
+                rst = self.bus(c.connections["ARST"], _where(c) + " ARST")
+                self.node(out, var.width, "arst",
+                          [pol, rst, Piece(var.width, None, 0, rv),
+                           [Piece(var.width, Ref("w", trans), 0)]], _where(c))
+            else:
+                self.node(out, var.width, "mux",
+                          [[Piece(var.width, Ref("s", var.name), 0)], d, en], _where(c))
+            var.next = out
+        self.deferred.append(fill)
+        note = ("a level-sensitive latch is transparent while its enable is asserted: its output reads "
+                "`en ? D : q` and its next value is the same, both read at the cycle's evaluation "
+                "instant (inputs applied just after the edge, outputs sampled before the next)")
         if note not in self.assumptions:
             self.assumptions.append(note)
 
@@ -1032,6 +1094,62 @@ class _Builder:
                 acc = [Piece(1, Ref("w", w), 0)]
             self.gate_en[gbit] = acc
         return self.gate_en[gbit]
+
+    def setup_clock_ratios(self) -> None:
+        """`[clock] related`: declare a fixed integer ratio between two clock
+        domains. `fast` has `ratio` rising edges per `slow` edge, phase-aligned
+        (`slow` ticks on every `ratio`-th `fast` tick). The free `tick_<clk>`
+        semantics stays the default: a relation only constrains the two named
+        clocks, by an auxiliary phase counter (state) and an assumption tying the
+        slow tick to `tick_fast && counter == ratio - 1`. The ticks remain free
+        inputs, so the difftest drives them freely and only proofs honour the
+        ratio. A `ratio` of 1 means the two clocks tick together."""
+        if not self.multiclock or not self.is_top:
+            return
+        for rel in (self.design.clock_relations if self.design else []):
+            fast, slow, ratio = rel["fast"], rel["slow"], rel["ratio"]
+            what = f"clock ratio {fast} x{ratio}"
+            tick_fast = [Piece(1, Ref("i", self.tick_fields[fast]), 0)]
+            tick_slow = [Piece(1, Ref("i", self.tick_fields[slow]), 0)]
+            if ratio == 1:
+                eq = self.fresh_wire("pc")
+                self.node(eq, 1, "eq", [False, 1, tick_fast, tick_slow], what)
+                self.checks.append(Check(self.names.fresh(f"ratio_{slow}"), "assume",
+                                         [Piece(1, None, 0, 1)], [Piece(1, Ref("w", eq), 0)],
+                                         f"{what} ({fast} and {slow} tick together)", internal=False))
+                self.assumptions.append(f"{what}: {fast} and {slow} tick together")
+                continue
+            width = max(1, (ratio - 1).bit_length())
+            cnt_name = self.st_names.fresh(f"_phase_{slow}")
+            cnt = StateVar(cnt_name, width, f"{what} phase counter", init=0,
+                           cell=f"$asiclib_ratio_{slow}", aux=True)
+            self.states.append(cnt)
+            cnt_bus = [Piece(width, Ref("s", cnt_name), 0)]
+            one = [Piece(width, None, 0, 1)]
+            wrap_at = [Piece(width, None, 0, ratio - 1)]
+            inc = self.fresh_wire("pc")
+            self.node(inc, width, "add", [False, width, cnt_bus, one], what)
+            wrap = self.fresh_wire("pc")
+            self.node(wrap, 1, "eq", [False, 1, cnt_bus, wrap_at], what)
+            rolled = self.fresh_wire("pc")
+            self.node(rolled, width, "mux",
+                      [[Piece(width, Ref("w", inc), 0)], [Piece(width, None, 0, 0)],
+                       [Piece(1, Ref("w", wrap), 0)]], what)
+            nxt = self.fresh_wire("pc")
+            self.node(nxt, width, "mux", [cnt_bus, [Piece(width, Ref("w", rolled), 0)], tick_fast],
+                      what)
+            cnt.next = nxt
+            # assume `tick_slow == (tick_fast && counter == ratio - 1)`
+            gated = self.fresh_wire("pc")
+            self.node(gated, 1, "and", [False, 1, tick_fast, [Piece(1, Ref("w", wrap), 0)]], what)
+            eq = self.fresh_wire("pc")
+            self.node(eq, 1, "eq", [False, 1, tick_slow, [Piece(1, Ref("w", gated), 0)]], what)
+            self.checks.append(Check(self.names.fresh(f"ratio_{slow}"), "assume",
+                                     [Piece(1, None, 0, 1)], [Piece(1, Ref("w", eq), 0)],
+                                     f"{what} ({slow} ticks once per {ratio} {fast} ticks)",
+                                     internal=False))
+            self.assumptions.append(f"{what}: {slow} ticks once per {ratio} {fast} ticks "
+                                    f"(phase-aligned; the free tick input is constrained by an assumption)")
 
     def init_of(self, q, origin: str) -> int:
         raw = self.net_attr(q, "init")
