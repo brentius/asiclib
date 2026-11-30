@@ -30,14 +30,14 @@ default, and a clock in no relation keeps its free tick.
 
 A level-sensitive latch (`$dlatch`/`$adlatch`) whose enable is a clock gate is
 the gated-clock register of M6 part 2; whose enable is anything else is a
-general latch: transparent while its enable is asserted (`en ? D : q`), both in
-its output and its next value.
+general latch. Its output is transparent while enabled, and its stored next
+value accounts for settling just after the clock edge.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import keyword
 import re
 
@@ -316,6 +316,7 @@ class _Builder:
         self.inputs: list[Signal] = []
         self.outputs: list[tuple[Signal, Bus]] = []
         self.states: list[StateVar] = []
+        self.general_latches: list[StateVar] = []
         self.memories: list[Memory] = []
         self.tick_fields: dict[str, str] = {}
         self.xsites: list[str] = []
@@ -671,6 +672,7 @@ class _Builder:
             self.comb(name, c)
         for fill in self.deferred:
             fill()
+        self.settle_general_latches()
 
         # outputs
         for p in mod.ports.values():
@@ -976,12 +978,9 @@ class _Builder:
     def latch_general(self, c):
         """A general level-sensitive latch (`$dlatch`/`$adlatch` whose enable is not
         a clock gate): transparent while its enable is asserted, holding
-        otherwise. Its output reads the transparent value `en ? D : q`, and its
-        next value is the same, both read at the cycle's evaluation instant (the
-        pre-step state and current inputs, the same instant outputs are sampled).
-        For `$adlatch` the asynchronous clear dominates both. A transparent latch
-        that feeds itself through combinational logic is a loop and is rejected
-        by the topological order check."""
+        otherwise. The output reads `en ? D : q` before the edge. After the edge,
+        `settle_general_latches` evaluates the same network with updated state.
+        Asynchronous clear dominates both phases."""
         if self.multiclock:
             raise Unsupported(f"{_where(c)}: a general level-sensitive latch (enable not a clock gate) "
                               f"in a multi-clock design; only latches on declared clock gates are "
@@ -991,6 +990,7 @@ class _Builder:
         name = self.st_names.fresh(origin)
         var = StateVar(name, width, origin, self.init_of(q, origin), cell=c.name, q_bits=tuple(q))
         self.states.append(var)
+        self.general_latches.append(var)
         en_pol = bool(c.param("EN_POLARITY"))
         is_arst = c.type == "$adlatch"
         out = self.fresh_wire("ql")
@@ -1018,11 +1018,54 @@ class _Builder:
                           [[Piece(var.width, Ref("s", var.name), 0)], d, en], _where(c))
             var.next = out
         self.deferred.append(fill)
-        note = ("a level-sensitive latch is transparent while its enable is asserted: its output reads "
-                "`en ? D : q` and its next value is the same, both read at the cycle's evaluation "
-                "instant (inputs applied just after the edge, outputs sampled before the next)")
+        note = ("transparent latch outputs are sampled before the edge. Their stored values also "
+                "settle after any edge while the current inputs are still applied")
         if note not in self.assumptions:
             self.assumptions.append(note)
+
+    def settle_general_latches(self) -> None:
+        if not self.general_latches or self.clock_name is None:
+            return
+
+        # Evaluate the latch cones again. A raw latch-state read uses the
+        # pre-edge transparent value, which a closing latch must retain.
+        updated = {v.name: Ref("w", v.next) for v in [*self.states, *self.memories] if v.next is not None}
+        needed = set()
+        pending = [v.next for v in self.general_latches]
+        while pending:
+            name = pending.pop()
+            if name not in needed:
+                needed.add(name)
+                pending.extend(self.nodes[name].refs())
+
+        settled: dict[str, Ref] = {}
+
+        def substitute(arg):
+            if isinstance(arg, Piece):
+                return replace(arg, ref=substitute(arg.ref))
+            if isinstance(arg, list):
+                return [substitute(part) for part in arg]
+            if isinstance(arg, Ref):
+                if arg.space == "s":
+                    return updated.get(arg.name, arg)
+                if arg.space == "w":
+                    return settled.get(arg.name, arg)
+            return arg
+
+        for node in self.order():
+            if node.name not in needed:
+                continue
+            if node.op == "cutOut":
+                raise Unsupported(f"{node.origin}: a cut output feeding a general latch needs a flat model")
+            args = [substitute(arg) for arg in node.args]
+            if args != node.args:
+                name = self.fresh_wire("ql")
+                self.node(name, node.width, node.op, args, node.origin, node.ty)
+                settled[node.name] = Ref("w", name)
+
+        for latch in self.general_latches:
+            if latch.next in settled:
+                latch.next = settled[latch.next].name
 
     # -- clock gates ----------------------------------------------------------------
 

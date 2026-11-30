@@ -305,19 +305,16 @@ set/reset flops (`$dffsr`, `$dffsre`, `$aldff`).
 
 ## General level-sensitive latches (M6, part 5)
 
-A latch whose enable is **not** a clock gate — the common RTL latch from an
-incomplete `always @*`, or a Liberty `latch` group used transparently — is now
-modelled as a general level-sensitive latch. Unlike the gated-clock case (whose
-enable is a clock, so `D` must come straight from flip-flops and the latch
-closes on the clock's falling edge), a general latch's enable is an ordinary
-combinational signal that is stable within a cycle, so at the cycle's
-evaluation instant it is simply transparent:
+A general level-sensitive latch has an ordinary data signal as its enable.
+Yosys can produce one from an incomplete `always @*` or from a Liberty
+`latch` group.
 
 - **Output reads `en ? D : q`** — a transparent latch passes its input through
   in the same cycle, which is what iverilog samples at the model's sampling
   point.
-- **Next value is the same `en ? D : q`**; the latch holds when its enable is
-  deasserted.
+- **Next value.** After the edge the latch network settles with updated
+  flip-flop and memory values and the same inputs. A latch that closes at the
+  edge holds its settled pre-edge value.
 - **Both enable polarities** are supported (`EN_POLARITY = 0` inverts the
   enable); an `$adlatch`'s asynchronous clear dominates both output and next.
 - **Rejected, fail-closed:** a general latch in a multi-clock design (its

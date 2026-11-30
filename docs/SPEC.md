@@ -190,16 +190,14 @@ checked.
   an enable, so a flip-flop on it takes D on a tick of the root clock exactly
   when the gate's enable was high. A latch on a gated clock is a register in the
   gate's root domain for the same reason.
-- **Level-sensitive latches.** A `$dlatch`/`$adlatch` whose enable is *not* a
-  clock gate is a general level-sensitive latch (the gated-clock case keeps the
-  tighter phase model above). It is transparent while its enable is asserted:
-  its output reads `en ? D : q` and its next value is the same, both read at the
-  cycle's evaluation instant (the pre-step state and current inputs, the same
-  instant outputs are sampled). An `$adlatch`'s asynchronous clear dominates
-  both. Both enable polarities are supported. A general latch is modelled in a
-  single-clock design; in a multi-clock design its enable waveform is not known
-  at the event level and it is rejected. A latch whose transparent value feeds
-  itself through combinational logic is a loop and is rejected.
+- **Level-sensitive latches.** For a general `$dlatch` or `$adlatch`, the
+  output reads `en ? D : q` before the edge. Flip-flops and memories update
+  on the edge, and the latch network settles again with the current inputs
+  still applied. A latch that closes at the edge retains its pre-edge value.
+  Both enable polarities are supported, and an `$adlatch`'s asynchronous clear
+  dominates in both phases. General latches require a single-clock or clockless
+  design and an acyclic transparent network. Use a flat model if a cut output
+  feeds a general latch that needs to settle after an edge.
 - **Initial state**: `init` gives each register its Verilog initial value, or
   zero when it has none. Proofs from `init` therefore speak about this power-on
   state. Properties meant to hold "after reset" must say so; interface rules

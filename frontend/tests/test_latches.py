@@ -99,6 +99,33 @@ def test_general_latch_fed_by_logic_is_now_supported(tmp_path):
 
 
 @needs_tools
+@pytest.mark.parametrize("source", ["flip_flop", "memory"])
+def test_general_latch_captures_after_clock_edge(tmp_path, source):
+    if source == "memory":
+        register = """reg sampled [0:1];
+    initial begin sampled[0] = 0; sampled[1] = 0; end
+    always @(posedge clk) sampled[a] <= d;"""
+        value = "sampled[a]"
+    else:
+        register = "reg sampled = 0; always @(posedge clk) sampled <= d;"
+        value = "sampled"
+    text = f"""
+module l(input clk, en, d, a, output reg q, q_chain);
+    {register}
+    initial begin q = 0; q_chain = 0; end
+    always @* if (en) q = {value};
+    always @* if (en) q_chain = q;
+endmodule
+"""
+    design = _design(tmp_path, "l", text, clock="clk")
+    model = ir.build(elaborate(design, tmp_path / "y"), design)
+    rows = [[value if sig.origin in {"en", "d"} else 0 for sig in model.inputs]
+            for value in (1, 0)]
+    result = difftest.difftest(design, model, rows=rows, workdir=tmp_path / "diff")
+    assert result.ok, result.render()
+
+
+@needs_tools
 def test_general_latch_loop_rejected(tmp_path):
     """A transparent latch that feeds itself is a combinational loop: rejected."""
     text = "module l(input en, output reg q); always @* if (en) q = ~q; endmodule"
