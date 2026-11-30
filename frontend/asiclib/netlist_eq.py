@@ -475,8 +475,9 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
     points at, with the same value on every cycle of a random run with resets.
     A name hint from the flop instance (`hints`) is tried first and settles the
     polarity, but the values still decide: a hint whose values disagree falls
-    through to the other candidates. This only proposes the map; the proof
-    checks it."""
+    through to the other candidates. A trace-confirmed named wire takes
+    precedence over a register bit selected by its trace alone. This only
+    proposes the map; the proof checks it."""
     hints, net_hints = hints or {}, net_hints or {}
     cache = cache if cache is not None else {}
     reached = {v.name: _reached(fanout, v.q_bits[0]) for v in flops}
@@ -550,6 +551,24 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
                                  f"decoder {reg} == {k} over {cycles} cycles", decoder=(reg, k),
                                  init=int(inits[reg] == k)))
             continue
+        # An input-free RTL net with the flop's name and values outranks an
+        # unrelated register with the same trace, especially on idle cycles.
+        nets = []
+        for ref, inv, via in cands[v.name]:
+            vals = ([row[ref[1]][widths[ref[1]] - 1 - ref[2]] for row in tra.rt]
+                    if ref[0] == "s" else tra.probes[probe_of[(ref[1], ref[2])]])
+            if "".join(vals[skip:]) == (flip if inv else mine):
+                nets.append((ref, inv, via, int(vals[0])))
+        if nets:
+            ref, inv, via, init = nets[0]
+            if ref[0] == "s":  # a state bit reached by a name form the register search missed
+                taken.add((ref[1], ref[2]))
+                out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), ref[1], ref[2],
+                                     inv, via, net=ref, init=(inits[ref[1]] >> ref[2]) & 1))
+            else:
+                out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), ref[1], ref[2],
+                                     inv, via, net=ref, defname=probe_of[(ref[1], ref[2])], init=init))
+            continue
         # a register bit (or its complement) with the flop's values
         regs = [(r, False) for r in sig.get(mine, [])] + [(r, True) for r in sig.get(flip, [])]
         regs = [c for c in regs if _domain(rtl, c[0][0]) == dom]
@@ -561,22 +580,6 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
             taken.add((reg, bit))
             out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, bit, inv,
                                  f"values over {cycles} cycles"))
-            continue
-        # an input-free RTL net with the flop's values
-        nets = []
-        for ref, inv, via in cands[v.name]:
-            vals = ([row[ref[1]][widths[ref[1]] - 1 - ref[2]] for row in tra.rt]
-                    if ref[0] == "s" else tra.probes[probe_of[(ref[1], ref[2])]])
-            if "".join(vals[skip:]) == (flip if inv else mine):
-                nets.append((ref, inv, via, int(vals[0])))
-        if nets:
-            ref, inv, via, init = nets[0]
-            if ref[0] == "s":  # a state bit reached by a name form the register search missed
-                out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), ref[1], ref[2],
-                                     inv, via, net=ref, init=(inits[ref[1]] >> ref[2]) & 1))
-            else:
-                out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), ref[1], ref[2],
-                                     inv, via, net=ref, defname=probe_of[(ref[1], ref[2])], init=init))
             continue
         # an unnamed decoder: `mine` is 1 exactly where a register takes one value
         found = _search_decoder(reg_vals, mine, flip, skip, lambda reg: _domain(rtl, reg) == dom)

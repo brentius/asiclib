@@ -86,6 +86,18 @@ def test_flop_holding_an_rtl_expression(tmp_path):
 
 
 @needs_tools
+def test_named_expression_precedes_indistinguishable_register(tmp_path):
+    design = _design(tmp_path)
+    # With d[1] held low, both lookup outputs agree with c[0] on the whole
+    # trace. They are different functions of c when d[1] can change.
+    design.netlist_stimulus = tmp_path / "stimulus.txt"
+    design.netlist_stimulus.write_text("d\n" + "0\n1\n" * 8, encoding="utf-8")
+    matches, result = netlist_eq.prove(design, tmp_path / "w")
+    assert sorted(m.via for m in matches if m.defname) == ["g[0]", "g[1]"]
+    assert result.ok, result.render()
+
+
+@needs_tools
 def test_wrong_function_fails_closed(tmp_path):
     design = _design(tmp_path, GL_WRONG)
     with pytest.raises(ASIClibError, match="matches no RTL register"):

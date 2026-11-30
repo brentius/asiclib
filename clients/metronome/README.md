@@ -48,3 +48,19 @@ The trace sends valid SPI reads and writes and an invalid command so matching
 sees the host FSM and several configuration registers change. The generated
 Lean theorem still quantifies over every input stream. An earlier random trace
 left several candidate flop correspondences indistinguishable.
+
+## November 30 proof diagnosis
+
+The directed run proposed a complete map for 3,157 netlist flops and Lean
+checked four candidate invariant clauses. One step witness satisfied those
+clauses and made RTL set `fl[12]` while the mapped netlist held it clear.
+Both cores' thread indices are below six in a second witness. Lean proved
+these bounds inductive, and replaying that witness reproduced the disagreement.
+
+The map had assigned the 30 retimed `grp` bits to unrelated register bits
+with the same sampled values. Replacing those assignments with their named
+RTL lookup expressions makes both next-state values of `fl[12]` equal to one
+on the replay. With that change to the state map, Lean proves the `fl[12]`
+step under the original four invariant clauses. The matcher now gives a
+trace-confirmed named wire priority over a register found only by its trace.
+Full v2 equivalence is still open.
