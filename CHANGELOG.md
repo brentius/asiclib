@@ -7,6 +7,8 @@
   candidate selection.
 - Netlist state matching can use a directed input trace. Metronome v2 includes
   a generator for SPI traffic that exercises its host FSM.
+- Added APB transfer checks, per-channel AXI-Lite stall checks, and sampled
+  SPI framing and data-stability checks.
 - Check the latest OSS CAD Suite nightly weekly and on demand. Push and pull
   request CI continue to use the pinned build.
 - Added a tutorial for verifying the UART example and inspecting its Lean proof.

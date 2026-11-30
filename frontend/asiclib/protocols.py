@@ -75,21 +75,19 @@ Rules (prev = the previous cycle, both cycles out of reset):
 * req_ack: `req` stays high from 10 (until ack) and stays low from 01 (until
   ack drops); `ack` stays low from 00 and stays high from 11. `req` rules are
   owned by the req side, `ack` rules by the ack side.
-* apb: `PENABLE -> PSEL`; `PENABLE` holds while `PREADY` is low; `PSEL`,
-  `PADDR`, `PWRITE` and `PWDATA` are stable for the whole transfer (from
-  setup until `PENABLE && PREADY`). Owned by the master. A `role = "slave"`
-  interface drives `pready`/`prdata` and asserts no rule: the slave's
-  read-data correctness and response latency are functional, not per-cycle
-  safety, and the master's rules become its assumptions.
+* apb: a selected access follows exactly one setup cycle and continues until
+  `PREADY`. `PSEL`, `PADDR`, `PWRITE` and write data stay stable over the
+  transfer. `PENABLE` may be high while another peripheral is selected.
+  `role = "master"` asserts these rules. `role = "slave"` assumes them.
 * axi_lite: each of the five channels (aw, w, b, ar, r) is an independent
   valid/ready handshake with the same stall rule as valid_ready: after a
   stall the channel's `valid` stays high and its payload is unchanged. Owned
   by the channel's source (manager for aw/w/ar, subordinate for b/r). No
   ordering between channels is asserted.
 * spi: the controller holds `sclk` at its idle level (`cpol`) whenever `cs_n`
-  is high, and asserts `cs_n` only while `sclk` is idle. Owned by the
-  controller. `cpha` selects the sampling edge; the serial MOSI/MISO data
-  timing relative to `sclk` edges is out of scope for this per-cycle monitor.
+  is high and when asserting `cs_n`. While selected, each data driver holds
+  its pin stable across the sampling edge indicated by `cpol` and `cpha`.
+  The monitor clock must observe each SCLK edge. Checks use sampled levels.
 """
 
 from __future__ import annotations
@@ -206,7 +204,7 @@ def parse(path, raw: dict) -> list[Interface]:
             if key not in spec:
                 raise ASIClibError(f"{where}: needs `{key}` (0 or 1)")
             value = spec[key]
-            if not isinstance(value, int) or value not in (0, 1):
+            if type(value) is not int or value not in (0, 1):
                 raise ASIClibError(f"{where}: `{key}` must be 0 or 1, not {value!r}")
             params[key] = value
         signals = {}
@@ -214,7 +212,12 @@ def parse(path, raw: dict) -> list[Interface]:
             if key not in spec:
                 raise ASIClibError(f"{where}: needs `{key}`")
             value = spec[key]
-            signals[key] = [value] if isinstance(value, str) else [str(v) for v in value]
+            if isinstance(value, str) and value:
+                signals[key] = [value]
+            elif isinstance(value, list) and all(isinstance(v, str) and v for v in value):
+                signals[key] = value
+            else:
+                raise ASIClibError(f"{where}: `{key}` needs port names")
             if key != "data" and len(signals[key]) != 1:
                 raise ASIClibError(f"{where}: `{key}` is one port")
             if not signals[key]:
@@ -304,24 +307,33 @@ def _rules(itf: Interface, ports, clock: str = "asiclib_clk", live: str = "asicl
                   f"  {n}_pready_q <= {pready};", f"  {n}_pwrite_q <= {pwrite};",
                   f"  {n}_paddr_q <= {paddr};", f"  {n}_pwdata_q <= {pwdata};", "end"]
         chk = f"{live} && {live_q}"
-        mid = f"{n}_psel_q && !({n}_penable_q && {n}_pready_q)"  # a transfer in progress at prev
+        mid = f"{n}_psel_q && !({n}_penable_q && {n}_pready_q)"
         rules += [
-            (kind("penable"), f"!({live} && {penable} && !{psel})"),
-            (kind("penable"), f"!({chk} && {n}_penable_q && !{n}_pready_q) || {penable}"),
+            (kind("penable"), f"!({live} && {psel} && {penable}) || ({live_q} && {mid})"),
+            (kind("penable"), f"!({chk} && {mid}) || {penable}"),
             (kind("psel"), f"!({chk} && {mid}) || {psel}"),
             (kind("paddr"), f"!({chk} && {mid}) || ({paddr} == {n}_paddr_q)"),
             (kind("pwrite"), f"!({chk} && {mid}) || ({pwrite} == {n}_pwrite_q)"),
-            (kind("pwdata"), f"!({chk} && {mid}) || ({pwdata} == {n}_pwdata_q)"),
+            (kind("pwdata"), f"!({chk} && {mid} && {n}_pwrite_q) || ({pwdata} == {n}_pwdata_q)"),
         ]
     elif itf.protocol == "spi":
         sclk, cs = itf.one("sclk"), itf.one("cs_n")
-        idle = "1'b1" if itf.params["cpol"] else "1'b0"
-        decls += [f"reg {n}_cs_q = 1'b1;",
-                  f"always @(posedge {clock}) begin", f"  {n}_cs_q <= {cs};", "end"]
+        mosi, miso = itf.one("mosi"), itf.one("miso")
+        cpol, cpha = itf.params["cpol"], itf.params["cpha"]
+        idle = f"1'b{cpol}"
+        sample_level = f"1'b{1 ^ cpol ^ cpha}"
+        decls += [f"reg {n}_cs_q = 1'b1;", f"reg {n}_sclk_q = {idle};",
+                  f"reg {n}_mosi_q = 1'b0;", f"reg {n}_miso_q = 1'b0;",
+                  f"always @(posedge {clock}) begin", f"  {n}_cs_q <= {cs};",
+                  f"  {n}_sclk_q <= {sclk};", f"  {n}_mosi_q <= {mosi};",
+                  f"  {n}_miso_q <= {miso};", "end"]
         chk = f"{live} && {live_q}"
+        sample = f"{chk} && !{n}_cs_q && !{cs} && ({sclk} == {sample_level}) && ({sclk} != {n}_sclk_q)"
         rules += [
             (kind("sclk"), f"!({live} && {cs} && ({sclk} != {idle}))"),
             (kind("sclk"), f"!({chk} && {n}_cs_q && !{cs} && ({sclk} != {idle}))"),
+            (kind("mosi"), f"!({sample}) || ({mosi} == {n}_mosi_q)"),
+            (kind("miso"), f"!({sample}) || ({miso} == {n}_miso_q)"),
         ]
     return decls, rules
 
@@ -386,16 +398,16 @@ def wrapper_text(design, netlist: Netlist, interfaces: list[Interface]) -> tuple
             lines += [f"  reg {n}_live_q = 1'b0;",
                       f"  always @(posedge {n}_clk) {n}_live_q <= {n}_live;"]
         monitor_clock = lambda itf: (f"{itf.name}_clk", f"{itf.name}_live", f"{itf.name}_live_q")
-    all_rules = []
     for itf in interfaces:
         clk, live, live_q = monitor_clock(itf)
         decls, rules = _rules(itf, ports, clk, live, live_q)
         lines.append(f"  // {itf.name}: {itf.protocol}, the design is the {itf.role}")
         lines += ["  " + d for d in decls]
-        all_rules += rules
-    lines.append("  always @* begin")
-    lines += [f"    {k} ({c});" for k, c in all_rules]
-    lines += ["  end", "endmodule", ""]
+        sensitivity = f"@(posedge {clk})" if len(design.clock_ports) > 1 else "@*"
+        lines += [f"  always {sensitivity} begin"]
+        lines += [f"    {kind} ({condition});" for kind, condition in rules]
+        lines += ["  end"]
+    lines += ["endmodule", ""]
     return name, "\n".join(lines)
 
 

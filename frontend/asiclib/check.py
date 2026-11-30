@@ -187,6 +187,8 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
         from asiclib import protocols
         wrapped = protocols.wrap(design, state["net"], design.interfaces, work / "interfaces")
         model = ir.build(elaborate(wrapped, work / "interfaces" / "yosys"), wrapped)
+        if not model.asserts():
+            return Step("interfaces", SKIP, "the declared roles only supply assumptions")
         s = proof_step("interfaces", model)
         names = ", ".join(f"{i.name} ({i.protocol} {i.role})" for i in design.interfaces)
         s.summary = f"{names}: {s.summary}"

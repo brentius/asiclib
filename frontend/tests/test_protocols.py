@@ -195,11 +195,41 @@ def test_apb_master_changes_addr_during_wait_is_refuted(tmp_path):
 
 
 @needs_tools
+@pytest.mark.parametrize("setup", ["skipped", "stalled"])
+def test_apb_requires_one_setup_cycle(tmp_path, setup):
+    if setup == "skipped":
+        rtl = APB_MASTER.replace("psel <= 1; penable <= 0;", "psel <= 1; penable <= 1;")
+    else:
+        rtl = APB_MASTER.replace("penable <= 1; st <= ACCESS;", "penable <= 0; st <= SETUP;")
+    d = _design(tmp_path, "apb_master", rtl, {"p": _apb_spec("master")})
+    _, result = _prove(d, tmp_path)
+    assert result.status == "refuted", result.render()
+
+
+@needs_tools
 def test_apb_role_must_match_port_directions(tmp_path):
     # a slave drives pready/prdata and receives the rest; a master is the mirror
     d = _design(tmp_path, "apb_master", APB_MASTER, {"p": _apb_spec("slave")})
     with pytest.raises(ASIClibError, match="check `role`"):
         protocols.wrapper_text(d, elaborate(d, tmp_path / "y"), d.interfaces)
+
+
+@needs_tools
+def test_apb_unselected_slave_can_see_shared_enable(tmp_path):
+    rtl = """
+module apb_slave (input clk, rst_n, psel, penable, pwrite,
+                  input [7:0] paddr, pwdata, output pready, output [7:0] prdata);
+    reg armed = 0;
+    always @(posedge clk) if (!rst_n) armed <= 1;
+    assign pready = 1'b1;
+    assign prdata = 8'b0;
+    // This assertion must fail when the master accesses another slave.
+    always @* if (rst_n && armed && !psel) assert (!penable);
+endmodule
+"""
+    d = _design(tmp_path, "apb_slave", rtl, {"p": _apb_spec("slave")})
+    _, result = _prove(d, tmp_path)
+    assert result.status == "refuted", result.render()
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +358,7 @@ def _spi_spec(role: str) -> dict:
 def test_spi_controller_ok(tmp_path):
     d = _design(tmp_path, "spi_ctrl", SPI_CTRL, {"f": _spi_spec("controller")})
     model, result = _prove(d, tmp_path)
-    assert len(model.asserts()) == 2 and len(model.assumes()) == 0
+    assert len(model.asserts()) == 3 and len(model.assumes()) == 1
     assert result.ok, result.render()
 
 
@@ -337,3 +367,14 @@ def test_spi_toggling_sclk_while_deselected_is_refuted(tmp_path):
     d = _design(tmp_path, "spi_ctrl", SPI_BAD, {"f": _spi_spec("controller")})
     _, result = _prove(d, tmp_path)
     assert result.status == "refuted", result.render()
+
+
+@needs_tools
+@pytest.mark.parametrize(("phase", "expected"), [(0, "refuted"), (1, "proved")])
+def test_spi_data_transition_depends_on_sampling_edge(tmp_path, phase, expected):
+    # A leading-edge data change is a shift in mode 1 and a sampling violation in mode 0.
+    rtl = SPI_CTRL.replace("3'd2: sclk <= 1;", "3'd2: begin sclk <= 1; mosi <= ~mosi; end")
+    spec = {**_spi_spec("controller"), "cpha": phase}
+    d = _design(tmp_path, "spi_ctrl", rtl, {"f": spec})
+    _, result = _prove(d, tmp_path)
+    assert result.status == expected, result.render()

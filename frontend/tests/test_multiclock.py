@@ -155,3 +155,12 @@ def test_interface_history_lives_in_its_clock(tmp_path):
     wrapped = protocols.wrap(d, net, d.interfaces, tmp_path / "w")
     model = ir.build(elaborate(wrapped, tmp_path / "y2"), wrapped)
     assert {"clk_a", "clk_b"} <= {v.clock for v in model.states}
+    nodes = {n.name: n for n in model.nodes}
+    enable_ticks = set()
+    for rule in model.asserts():
+        enable = rule.en[0].ref
+        assert isinstance(enable, ir.Ref) and enable.space == "w"
+        tick = nodes[enable.name].args[-1][0].ref
+        assert isinstance(tick, ir.Ref) and tick.space == "i"
+        enable_ticks.add(tick.name)
+    assert enable_ticks == set(model.tick_fields.values())

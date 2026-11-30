@@ -126,9 +126,14 @@ implies, so a swapped role is an error, not a vacuous proof.
 |---|---|---|
 | `valid_ready` | `valid`, `ready` (1 bit), `data` (list) | after a stall (`valid && !ready`), `valid` stays high and `data` is unchanged. Owned by the valid side: `role = "source"` means the design drives `valid`/`data`; `"sink"` means it drives `ready` |
 | `req_ack` | `req`, `ack` (1 bit) | four-phase, `(req, ack)`: 00 → 10 → 11 → 01 → 00. `req` holds from 10 and stays low from 01 (owned by the req side); `ack` stays low from 00 and holds from 11 (owned by the ack side). `role = "source"` means the design drives `req` |
-| `apb` | `psel`, `penable`, `pwrite`, `pready` (1 bit); `paddr`, `pwdata`, `prdata` (buses) | `PENABLE → PSEL`; `PENABLE` holds while `PREADY` is low; `PSEL`, `PADDR`, `PWRITE`, `PWDATA` are stable for the whole transfer (setup through `PENABLE && PREADY`). Owned by the master. `role = "master"` means the design drives `psel`/`penable`/`pwrite`/`paddr`/`pwdata`; `"slave"` means it drives `pready`/`prdata` and asserts no rule (its read-data and latency are functional; the master's rules become its assumptions) |
-| `axi_lite` | five independent channels, each `*valid`, `*ready` (1 bit) and payload buses (`awaddr`, `wdata`, `wstrb`, `bresp`, `araddr`, `rdata`, `rresp`) | each channel is a `valid_ready` handshake with the same stall rule, owned by the channel's source. `role = "manager"` drives aw/w/ar valid+payload and b/r ready; `"subordinate"` drives the rest. No ordering between channels is asserted (the channels are independent) |
-| `spi` | `sclk`, `cs_n`, `mosi`, `miso` (1 bit); `cpol`, `cpha` (0/1) | the controller holds `sclk` at `cpol` whenever `cs_n` is high, and asserts `cs_n` only while `sclk` is idle. Owned by the controller. `cpha` selects the sampling edge; MOSI/MISO serial data timing relative to `sclk` edges is not checked. `role = "controller"` drives `sclk`/`cs_n`/`mosi`; `"peripheral"` drives `miso` |
+| `apb` | `psel`, `penable`, `pwrite`, `pready` (1 bit) and `paddr`, `pwdata`, `prdata` (buses) | Each selected access follows one setup cycle and holds select, address, direction and write data until ready. `penable` can be high for other peripherals while this select is low. `role = "master"` drives select, enable, direction, address and write data. `"slave"` drives ready and read data and takes the master rules as assumptions. |
+| `axi_lite` | Five `*valid`, `*ready` pairs (1 bit) with payloads `awaddr`, `wdata`, `wstrb`, `bresp`, `araddr`, `rdata`, `rresp` | Each channel independently uses the `valid_ready` stall rule, owned by its source. `role = "manager"` drives AW/W/AR valid and payload plus B/R ready. `"subordinate"` drives the remaining pins. The rules cover per-channel stall safety. |
+| `spi` | `sclk`, `cs_n`, `mosi`, `miso` (1 bit) and `cpol`, `cpha` (0/1) | The controller holds SCLK at `cpol` when deselected and when asserting active-low CS. Each driver keeps its data pin stable across the selected sampling edge for the mode. `role = "controller"` drives SCLK, CS and MOSI. `"peripheral"` drives MISO. |
+
+The SPI monitor describes one chip-select and observes SCLK from the configured
+interface clock. Use a monitor clock that observes each SCLK transition. The
+checks cover sampled levels and data stability across samples. Physical
+setup and hold timing still belongs to timing analysis.
 
 Mechanism: `check` generates a monitor module, `asiclib_if_<top>`. It has the
 design's ports, the design as instance `asiclib_dut`, history registers, and
