@@ -32,7 +32,7 @@ liberty = ["lib/cells.lib"]     # cell meaning: `function` and `ff` groups
 top = "counter"                 # optional; default [design] top
 
 [interfaces.out]                # standard handshakes on the ports (asiclib.protocols)
-protocol = "valid_ready"        # or "req_ack"
+protocol = "valid_ready"        # or "req_ack", "apb", "axi_lite", "spi"
 role = "source"                 # the design drives valid/data ("sink": it drives ready)
 valid = "o_valid"
 ready = "o_ready"
