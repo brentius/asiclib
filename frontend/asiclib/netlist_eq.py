@@ -267,15 +267,19 @@ class Traces:
     gt: list[dict[str, str]]
     probes: dict[str, list[str]] = field(default_factory=dict)
     skip: int = 3  # power-on states differ (inverted flops); compare after the first reset
+    rows: list[list[int]] | None = None
 
 
 def _run_traces(rtl: Model, gate: Model, probes: dict[str, tuple[Ref, int]],
-                design: Design, workdir) -> Traces:
+                design: Design, workdir, *, previous: Traces | None = None) -> Traces:
     from asiclib import difftest
     with tempfile.TemporaryDirectory(prefix="asiclib-sig-") as tmp:
         work = Path(workdir).resolve() / "signatures" if workdir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
-        if design.netlist_stimulus is None:
+        gt = None
+        if previous is not None and previous.rows is not None:
+            rows, gt = previous.rows, previous.gt
+        elif design.netlist_stimulus is None:
             rows = difftest.stimulus(rtl, SIG_CYCLES, 1, design.reset, design.reset_active_low)
         else:
             try:
@@ -285,9 +289,11 @@ def _run_traces(rtl: Model, gate: Model, probes: dict[str, tuple[Ref, int]],
             if len(rows) <= Traces.skip:
                 raise ASIClibError(f"{design.netlist_stimulus}: netlist matching needs more than "
                                    f"{Traces.skip} cycles")
-        rt, values = difftest.state_probe_trace(rtl, rows, work, probes)
-        gt = difftest.state_trace(gate, rows, work)
-    return Traces(rt, gt, values)
+        rt, values = difftest.state_probe_trace(rtl, rows, work, probes,
+                                                timeout=NETLIST_TRACE_TIMEOUT)
+        if gt is None:
+            gt = difftest.state_trace(gate, rows, work, timeout=NETLIST_TRACE_TIMEOUT)
+    return Traces(rt, gt, values, rows=rows)
 
 
 def _match_values(m: FlopMatch, tra: Traces, widths: dict[str, int]) -> list[str]:
@@ -485,13 +491,14 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
                 probe_of[(ref[1], ref[2])] = f"net_{len(probe_of)}"
     probes = {p: (Ref("w", name), bit) for (name, bit), p in probe_of.items()}
     if probes:
-        tra = _run_traces(rtl, gate, probes, design, workdir)
+        tra = _run_traces(rtl, gate, probes, design, workdir, previous=cache["traces"])
         cache["traces"] = tra
     else:
         tra = cache["traces"]
     widths = {v.name: v.width for v in rtl.states}
     inits = {v.name: v.init for v in rtl.states}
     skip = tra.skip
+    cycles = len(tra.gt) - skip
     sig: dict[str, list[tuple[str, int]]] = {}
     for v in rtl.states:
         for k in range(v.width):
@@ -517,7 +524,7 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
                 inv = vals == flip
                 taken.add((reg, bit))
                 out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, bit, inv,
-                                     "values over %d cycles" % SIG_CYCLES))
+                                     f"values over {cycles} cycles"))
                 continue
         # a decoder `R == k`, for a register the flop's name points at
         bases: list[str] = []
@@ -540,7 +547,7 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
             decs.sort(key=lambda d: d[2])
             reg, k, inv = decs[0]
             out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, 0, inv,
-                                 f"decoder {reg} == {k} over {SIG_CYCLES} cycles", decoder=(reg, k),
+                                 f"decoder {reg} == {k} over {cycles} cycles", decoder=(reg, k),
                                  init=int(inits[reg] == k)))
             continue
         # a register bit (or its complement) with the flop's values
@@ -553,7 +560,7 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
             (reg, bit), inv = regs[0]
             taken.add((reg, bit))
             out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, bit, inv,
-                                 f"values over {SIG_CYCLES} cycles"))
+                                 f"values over {cycles} cycles"))
             continue
         # an input-free RTL net with the flop's values
         nets = []
@@ -576,7 +583,7 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
         if found is not None:
             reg, k, inv = found
             out.append(FlopMatch(v.name, emit_lean.field_path(names, v.name, str), reg, 0, inv,
-                                 f"decoder {reg} == {k} over {SIG_CYCLES} cycles", decoder=(reg, k),
+                                 f"decoder {reg} == {k} over {cycles} cycles", decoder=(reg, k),
                                  init=int(inits[reg] == k)))
             continue
         # a name match whose values disagree keeps its name: the values may be
@@ -590,11 +597,11 @@ def _match_by_trace(rtl: Model, gate: Model, rtl_key_bit: dict, reg_of_name: dic
         if hint is not None:
             reg, bit = hint
             raise ASIClibError(f"netlist flop {v.cell} ({v.name}) is named after RTL register "
-                               f"{reg} bit {bit}, but its values over {SIG_CYCLES} random cycles "
+                               f"{reg} bit {bit}, but its values over {cycles} cycles "
                                f"are neither that bit's nor its complement's, nor a decoder of it")
         seen = sorted({n for b, _ in reached[v.name] for n, _ in gnames.get(b, [])})[:8]
         raise ASIClibError(f"netlist flop {v.cell} ({v.name}) matches no RTL register bit by name, "
-                           f"nor by its values over {SIG_CYCLES} random cycles"
+                           f"nor by its values over {cycles} cycles"
                            + (f", nor an input-free RTL net of that name (names seen: {seen})"
                               if not cands[v.name] else ""))
     return out
@@ -640,6 +647,7 @@ def _knob(name: str, default: int) -> int:
 
 
 MAX_INVARIANT_CANDIDATES = _knob("MAX_INVARIANT_CANDIDATES", 128)
+NETLIST_TRACE_TIMEOUT = _knob("NETLIST_TRACE_TIMEOUT", 1800)
 MAX_PARTNERS = _knob("MAX_PARTNERS", 4)
 # Value-set invariants: a register whose reachable values the trace shows as a
 # proper subset of its width's values. The width bound keeps the Lean terms
@@ -954,8 +962,8 @@ def _rich_values(rtl: Model, design: Design, workdir,
                  cache: dict) -> tuple[dict[str, set[int]] | None, list[str]]:
     """Reachable values of every RTL register over several long, seeded runs.
 
-    The first signature run has one seed and `SIG_CYCLES`; value sets need to see
-    rare states (a walking-zero register visits nine values), so this runs
+    The matching trace may miss rare states (a walking-zero register visits
+    nine values), so this also runs
     `VALUE_SET_RUNS` long segments in one Lean execution. The result is only
     used to propose candidates: a value the run missed makes the candidate fail
     Houdini, never the proof."""
@@ -974,7 +982,7 @@ def _rich_values(rtl: Model, design: Design, workdir,
             rows += difftest.stimulus(rtl, VALUE_SET_CYCLES, seed, design.reset,
                                       design.reset_active_low)
         try:
-            trace = trace + difftest.state_trace(rtl, rows, work)
+            trace = trace + difftest.state_trace(rtl, rows, work, timeout=NETLIST_TRACE_TIMEOUT)
         except (ASIClibError, OSError, TimeoutExpired) as exc:
             notes.append(f"additional value trace unavailable ({exc}); using the matching trace")
     # every printed state lies on a run from `init`, so every one is reachable

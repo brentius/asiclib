@@ -421,13 +421,14 @@ def main : IO Unit := do
 """
 
 
-def state_trace(model: Model, rows: list[list[int]], work: Path) -> list[dict[str, str]]:
+def state_trace(model: Model, rows: list[list[int]], work: Path, *,
+                timeout: float = 900) -> list[dict[str, str]]:
     """Each cycle's registers (as bit strings, MSB first) of the Lean model under `rows`."""
-    return state_probe_trace(model, rows, work)[0]
+    return state_probe_trace(model, rows, work, timeout=timeout)[0]
 
 
 def state_probe_trace(model: Model, rows: list[list[int]], work: Path,
-                      probes: dict[str, tuple[Ref, int]] | None = None
+                      probes: dict[str, tuple[Ref, int]] | None = None, *, timeout: float = 900
                       ) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
     """The registers per cycle, and the bit each probe takes, where a probe is
     `(wire Ref, bit)` evaluated on that cycle's state (`emit_lean.probe_def`)."""
@@ -446,7 +447,8 @@ def state_probe_trace(model: Model, rows: list[list[int]], work: Path,
         text = head + "\n".join(defs) + f"\nend {ns}" + tail
     src.write_text(text + _lean_state_main(model, ns, list(probes)), encoding="utf-8")
     text = "".join("c " + " ".join(map(str, row)) + "\n" for row in rows)
-    result = tools.run([lake, "env", "lean", "--run", src], tools.lean_root(), input=text)
+    result = tools.run([lake, "env", "lean", "--run", src], tools.lean_root(),
+                       input=text, timeout=timeout)
     if result.returncode != 0:
         raise ASIClibError(f"the Lean model failed to run:\n{result.stdout.strip()[-3000:]}")
     out, values = [], {p: [] for p in probes}

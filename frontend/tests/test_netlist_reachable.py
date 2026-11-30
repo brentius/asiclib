@@ -233,11 +233,21 @@ def test_netlist_uses_configured_stimulus_on_both_models(tmp_path, monkeypatch):
         assert rows == [[0], [3], [2], [1]]
         return []
 
+    gate_calls = 0
+
+    def gate_trace(model, rows, work, **kwargs):
+        nonlocal gate_calls
+        gate_calls += 1
+        return capture(model, rows, work)
+
     monkeypatch.setattr(difftest, "state_probe_trace",
-                        lambda model, rows, work, probes: (capture(model, rows, work), {}))
-    monkeypatch.setattr(difftest, "state_trace", capture)
+                        lambda model, rows, work, probes, **kwargs: (capture(model, rows, work), {}))
+    monkeypatch.setattr(difftest, "state_trace", gate_trace)
     model = SimpleNamespace(inputs=[SimpleNamespace(origin="d", width=2)])
-    netlist_eq._run_traces(model, model, {}, design, tmp_path)
+    first = netlist_eq._run_traces(model, model, {}, design, tmp_path)
+    (tmp_path / "stim.txt").write_text("d\n1\n1\n1\n1\n", encoding="utf-8")
+    netlist_eq._run_traces(model, model, {}, design, tmp_path, previous=first)
+    assert gate_calls == 1
 
 
 @needs_tools
