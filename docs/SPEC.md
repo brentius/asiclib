@@ -186,6 +186,9 @@ checked.
   ticks. Ratio chains must be acyclic, and each clock may be `slow` in at most
   one ratio. With a declared ratio, `netlist`, `equiv` and `cuts` return an
   unsupported-configuration error.
+  For synchronous reset, set `[check] reset_cycles` long enough to include an
+  edge in each domain that needs reset. A 2:1 ratio followed by 3:1 needs six
+  initial reset cycles for the slowest domain to tick.
 - **Clock gates** stay per domain: a gated clock is its declared root clock with
   an enable, so a flip-flop on it takes D on a tick of the root clock exactly
   when the gate's enable was high. A latch on a gated clock is a register in the

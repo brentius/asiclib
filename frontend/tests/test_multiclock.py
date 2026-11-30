@@ -269,6 +269,8 @@ def test_ratio_config_validation(tmp_path):
         ('ports = ["clk_a", "clk_b"]\nrelated = [{ fast = "clk_a", slow = "clk_a", ratio = 2 }]\n', "same clock"),
         ('ports = ["clk_a", "clk_b"]\nrelated = [{ fast = "clk_a", slow = "clk_b", ratio = 0 }]\n',
          "positive integer"),
+        ('ports = ["clk_a", "clk_b"]\nrelated = [{ fast = "clk_a", slow = "clk_b", ratio = 2, '
+         'phase = 1 }]\n', "unknown keys"),
         ('ports = ["clk_a", "clk_b"]\nrelated = [{ fast = "clk_a", slow = "clk_b", ratio = 2 },'
          ' { fast = "clk_a", slow = "clk_b", ratio = 3 }]\n', "more than one ratio"),
         ('ports = ["clk_a", "clk_b"]\nrelated = [{ fast = "clk_a", slow = "clk_b", ratio = 2 },'
@@ -281,3 +283,27 @@ def test_ratio_config_validation(tmp_path):
              '[{ fast = "clk_b", slow = "clk_c", ratio = 3 }, '
              '{ fast = "clk_a", slow = "clk_b", ratio = 2 }]\n')
     assert [rel["slow"] for rel in d.clock_relations] == ["clk_b", "clk_c"]
+
+
+@needs_tools
+def test_chained_ratios_reset_slowest_domain(tmp_path):
+    text = """
+module ratio_chain(input clk_a, clk_b, clk_c, rst_n, output reg q);
+  always @(posedge clk_c) if (!rst_n) q <= 0; else q <= ~q;
+endmodule
+"""
+    d = _design(tmp_path, "ratio_chain", text, ["clk_a", "clk_b", "clk_c"])
+    d.reset = "rst_n"
+    d.clock_relations = [{"fast": "clk_b", "slow": "clk_c", "ratio": 3},
+                         {"fast": "clk_a", "slow": "clk_b", "ratio": 2}]
+    model = ir.build(elaborate(d, tmp_path / "y"), d)
+    rows = difftest.stimulus(model, 100, 3, reset=d.reset, reset_cycles=6)
+    indices = {sig.name: index for index, sig in enumerate(model.inputs)}
+    fast, mid, slow = (indices[model.tick_fields[name]] for name in d.clock_ports)
+    edges = 0
+    for row in rows:
+        edges += row[fast]
+        assert row[mid] == int(row[fast] and edges % 2 == 0)
+        assert row[slow] == int(row[fast] and edges % 6 == 0)
+    result = difftest.difftest(d, model, rows=rows, workdir=tmp_path / "diff")
+    assert result.ok and result.wildcards == 6, result.render()

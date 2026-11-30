@@ -205,11 +205,17 @@ def resolve_clock_relations(path: str | Path, raw: dict, clock_ports: list[str])
     rels = raw["related"]
     if not isinstance(rels, list) or not rels:
         raise ASIClibError(f"{path}: [clock] related must be a non-empty list of tables")
+    keys = {"fast", "slow", "ratio"}
     pending = {}
     for i, r in enumerate(rels):
-        if not isinstance(r, dict) or not {"fast", "slow", "ratio"} <= set(r):
+        if not isinstance(r, dict) or not keys <= set(r):
             raise ASIClibError(f"{path}: [clock] related[{i}] needs `fast`, `slow` and `ratio`")
-        fast, slow = str(r["fast"]), str(r["slow"])
+        unknown = set(r) - keys
+        if unknown:
+            raise ASIClibError(f"{path}: [clock] related[{i}] unknown keys {sorted(unknown)}")
+        fast, slow = r["fast"], r["slow"]
+        if not isinstance(fast, str) or not isinstance(slow, str):
+            raise ASIClibError(f"{path}: [clock] related[{i}] `fast` and `slow` must be port names")
         ratio = r["ratio"]
         if isinstance(ratio, bool) or not isinstance(ratio, int) or ratio < 1:
             raise ASIClibError(f"{path}: [clock] related[{i}] `ratio` must be a positive integer")
