@@ -27,3 +27,4 @@ sg13cmos5l_lgcp_1 = { clock = "CLK", enable = ["GATE"], gated = "GCLK" }
 sources = ["../../../jane street comp/data/raw/tt_gds_action_v2_stock_20261115/GDS_logs/runs/wokwi/06-yosys-synthesis/tt_um_brentius_metronome.nl.v",
            "../../.work/met2/src/md2_sram_bb.v"]
 liberty = ["../../../jane street comp/build/pdk/sg13cmos5l_stdcell_typ_1p20V_25C.lib"]
+stimulus = "../../.work/met2/spi_stimulus.txt"

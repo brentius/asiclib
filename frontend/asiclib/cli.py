@@ -137,8 +137,9 @@ def cmd_gen(args) -> int:
                                 matches, design=design, workdir=args.workdir, cache=cache)
         gout.write_text(g.comp_text, encoding="utf-8")
         geout.write_text(g.eq_text, encoding="utf-8")
+        theorem = "rtl_eq_netlist" if netlist_eq.init_matches(rtl, gate, matches) else "rtl_eq_netlist_from"
         print(f"generated {gout} ({len(gate.states)} flops, {len(gate.nodes)} nodes) and {geout} "
-              f"(rtl_eq_netlist)")
+              f"({theorem})")
     return 0
 
 

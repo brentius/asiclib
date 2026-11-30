@@ -65,10 +65,12 @@ the file also proves `rtl_eq_netlist` from the two `init`s.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
+from subprocess import TimeoutExpired
 import tempfile
 import time
 from typing import Callable
@@ -260,7 +262,7 @@ def _register_names(rtl_names: dict[int, list[tuple[str, int]]], bit_reg: dict[i
 @dataclass
 class Traces:
     """The RTL state trace, the netlist flop trace and any probed RTL nets, over
-    one random run with resets."""
+    the same input sequence."""
     rt: list[dict[str, str]]
     gt: list[dict[str, str]]
     probes: dict[str, list[str]] = field(default_factory=dict)
@@ -273,7 +275,16 @@ def _run_traces(rtl: Model, gate: Model, probes: dict[str, tuple[Ref, int]],
     with tempfile.TemporaryDirectory(prefix="asiclib-sig-") as tmp:
         work = Path(workdir).resolve() / "signatures" if workdir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
-        rows = difftest.stimulus(rtl, SIG_CYCLES, 1, design.reset, design.reset_active_low)
+        if design.netlist_stimulus is None:
+            rows = difftest.stimulus(rtl, SIG_CYCLES, 1, design.reset, design.reset_active_low)
+        else:
+            try:
+                rows = difftest.read_stimulus(rtl, design.netlist_stimulus)
+            except (OSError, ValueError) as exc:
+                raise ASIClibError(f"{design.netlist_stimulus}: {exc}") from exc
+            if len(rows) <= Traces.skip:
+                raise ASIClibError(f"{design.netlist_stimulus}: netlist matching needs more than "
+                                   f"{Traces.skip} cycles")
         rt, values = difftest.state_probe_trace(rtl, rows, work, probes)
         gt = difftest.state_trace(gate, rows, work)
     return Traces(rt, gt, values)
@@ -311,8 +322,8 @@ def match_flops(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist,
     """Propose one RTL value per netlist flop, fail closed.
 
     Names propose first (the net on the flop's output, through inverters and
-    buffers, against the RTL nets that carry register bits), then a random run
-    with resets disposes: a name match whose values disagree is unresolved
+    buffers, against the RTL nets that carry register bits). A name match whose
+    values disagree on the random or configured input trace is unresolved
     again, like a flop with no name. Unresolved flops are matched to a register
     bit by its value trace (or its complement), to an input-free RTL net, or to
     a decoder `R == k` of a register `R` that the name points at (LibreLane's
@@ -648,7 +659,7 @@ MAX_SEARCH_ROUNDS = _knob("INVARIANT_ROUNDS", 3)
 MAX_GUIDED_PER_ROUND = _knob("MAX_GUIDED_PER_ROUND", 32)
 PROBE_WORKERS = _knob("PROBE_WORKERS", 3)
 PROBE_TIMEOUT = _knob("PROBE_TIMEOUT", 1800)
-MAX_PROBE_GROUPS = _knob("MAX_PROBE_GROUPS", 64)
+MAX_PROBE_GROUPS = _knob("MAX_PROBE_GROUPS", 0)  # zero checks every group
 # Probe the step lemmas even with no candidate at all. Off by default: with
 # nothing to search for it would duplicate the main proof; the guidance tests
 # turn it on to exercise counterexamples -> candidates from scratch.
@@ -892,7 +903,7 @@ def invariant_candidates(rtl: Model, matches: list[FlopMatch], tra: Traces,
                     known.add(bc.desc)
         # the most restrictive first: few reachable values out of many
         vcands.sort(key=lambda c: (len(values.get(c.reg) or ()), widths[c.reg]))
-        const1.sort(key=lambda c: c.desc)
+        const1.sort(key=lambda c: ((c.reg, 0) not in covered, c.desc))
         cands += vcands[:MAX_VALUE_CANDIDATES]
         cands += const1[:MAX_ONE_BIT_CANDIDATES]
 
@@ -939,8 +950,8 @@ def invariant_candidates(rtl: Model, matches: list[FlopMatch], tra: Traces,
     return cands
 
 
-def _rich_values(rtl: Model, design: Design | None, workdir,
-                 cache: dict) -> dict[str, set[int]] | None:
+def _rich_values(rtl: Model, design: Design, workdir,
+                 cache: dict) -> tuple[dict[str, set[int]] | None, list[str]]:
     """Reachable values of every RTL register over several long, seeded runs.
 
     The first signature run has one seed and `SIG_CYCLES`; value sets need to see
@@ -948,11 +959,13 @@ def _rich_values(rtl: Model, design: Design | None, workdir,
     `VALUE_SET_RUNS` long segments in one Lean execution. The result is only
     used to propose candidates: a value the run missed makes the candidate fail
     Houdini, never the proof."""
+    if not VALUE_SETS_ENABLED:
+        return None, []
     if "values" in cache:
-        return cache["values"]
-    if design is None or cache.get("traces") is None:
-        return None
+        return cache["values"], []
     from asiclib import difftest
+    trace = cache["traces"].rt
+    notes: list[str] = []
     with tempfile.TemporaryDirectory(prefix="asiclib-values-") as tmp:
         work = Path(workdir).resolve() / "values" if workdir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
@@ -960,11 +973,14 @@ def _rich_values(rtl: Model, design: Design | None, workdir,
         for seed in range(1, VALUE_SET_RUNS + 1):
             rows += difftest.stimulus(rtl, VALUE_SET_CYCLES, seed, design.reset,
                                       design.reset_active_low)
-        trace = difftest.state_trace(rtl, rows, work)
+        try:
+            trace = trace + difftest.state_trace(rtl, rows, work)
+        except (ASIClibError, OSError, TimeoutExpired) as exc:
+            notes.append(f"additional value trace unavailable ({exc}); using the matching trace")
     # every printed state lies on a run from `init`, so every one is reachable
     values = {v.name: {int(row[v.name], 2) for row in trace} for v in rtl.states}
     cache["values"] = values
-    return values
+    return values, notes
 
 
 def _error_lines(text: str) -> set[int]:
@@ -989,9 +1005,9 @@ def counterexamples(text: str) -> dict[str, tuple[int, int]]:
     return out
 
 
-def _houdini(rtl: Model, rns: str, model_text: str, rdefs: list[str],
+def _houdini(rns: str, model_text: str, rdefs: list[str],
              cands: list[Candidate], workdir, ns: str,
-             timeout: float = 7200, base: list[Candidate] = ()) -> tuple[str | None, list[Candidate]]:
+             timeout: float = 7200, base: tuple[Candidate, ...] = ()) -> list[Candidate]:
     """Greedy Houdini, with Lean as the oracle: assume the conjunction of the
     kept candidates and all remaining ones, prove each remaining candidate's
     step (and its value at `init`) separately, drop the ones that fail, repeat.
@@ -1004,14 +1020,10 @@ def _houdini(rtl: Model, rns: str, model_text: str, rdefs: list[str],
     from asiclib import tools
     base = list(base)
     alive = list(cands)
-    base_text = _conjunction(base) if base else None
     if not alive:
-        return base_text, []
-    if workdir:
-        work = Path(workdir).resolve() / "invariant"
-        work.mkdir(parents=True, exist_ok=True)
-    else:
-        work = Path(tempfile.mkdtemp(prefix="asiclib-houdini-"))
+        return []
+    work = Path(workdir).resolve() / "invariant"
+    work.mkdir(parents=True, exist_ok=True)
     src = work / "Houdini.lean"
     imports: list[str] = []
     for line in model_text.splitlines():
@@ -1052,18 +1064,20 @@ def _houdini(rtl: Model, rns: str, model_text: str, rdefs: list[str],
         try:
             res = tools.run([tools.require("lake"), "env", "lean", src], tools.lean_root(),
                             timeout=timeout)
-        except Exception:  # a timeout: keep the previous round's invariant
-            return base_text, []
+        except (OSError, TimeoutExpired) as exc:
+            src.with_suffix(".log").write_text(str(exc), encoding="utf-8")
+            return []
+        src.with_suffix(".log").write_text(res.stdout, encoding="utf-8")
         if res.returncode == 0 and "error" not in res.stdout:
-            return conj, alive
+            return alive
         errors = _error_lines(res.stdout)
         bad = {k for k, rs in blocks.items() for a, b in rs for ln in errors if a <= ln <= b}
         if not bad:
-            return base_text, []  # failure outside a candidate (parse error, unknown name)
+            return []  # failure outside a candidate (parse error, unknown name)
         alive = [c for k, c in enumerate(alive) if k not in bad]
         if not alive:
-            return base_text, []
-    return base_text, alive
+            return []
+    return []
 
 
 def _group_chunks(matches: list[FlopMatch]) -> list[tuple[int, list[FlopMatch]]]:
@@ -1073,12 +1087,13 @@ def _group_chunks(matches: list[FlopMatch]) -> list[tuple[int, list[FlopMatch]]]
     return [(g0 // group, matches[g0:g0 + group]) for g0 in range(0, len(matches), group)]
 
 
-def _probe_header(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
-                  prelude: list[str], inv_body: str, rns: str, gns: str,
-                  probe_ns: str) -> list[str]:
-    """One self-contained Lean file's prefix: both models, the state map and the
-    candidate invariant. A group lemma is appended per file, so an iteration is
-    one group's proof, not the 10 MB bundle."""
+_PROBE_OPTIONS = ["set_option autoImplicit false", "set_option maxRecDepth 100000",
+                  "set_option maxHeartbeats 0", "set_option linter.all false", ""]
+
+
+def _probe_model(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
+                 prelude: list[str], rns: str, gns: str, probe_ns: str) -> list[str]:
+    """Both models and their state map, shared by all refinement rounds."""
     imports: list[str] = []
     body: list[str] = []
     for text in (rtext, gtext):
@@ -1088,17 +1103,15 @@ def _probe_header(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
                     imports.append(line)
             else:
                 body.append(line)
-    lines = ["/- asiclib: per-group reachable-state step probe. Do not edit. -/"]
+    lines = ["/- asiclib: shared model for reachable-state step probes. Do not edit. -/"]
     lines += imports + ["import ASIClib.Equiv", ""]
-    lines += ["set_option autoImplicit false", "set_option maxRecDepth 100000",
-              "set_option maxHeartbeats 0", "set_option linter.all false", ""]
+    lines += _PROBE_OPTIONS
     lines += body
     lines += [f"namespace {probe_ns}", "", "open ASIClib", ""]
     lines += list(prelude)
     lines += [f"def abs (s : {rns}.State) : {gns}.State :=",
               emit_lean._record([(m.field, _expr(rtl, m)) for m in matches], f"{gns}.State"), ""]
-    lines += [f"def inv (s : {rns}.State) : Bool :=", f"  {inv_body}", ""]
-    return lines
+    return lines + [f"end {probe_ns}", ""]
 
 
 def _probe_lemma(chunk: list[FlopMatch], index: int, rns: str, gns: str,
@@ -1121,49 +1134,73 @@ def _probe_lemma(chunk: list[FlopMatch], index: int, rns: str, gns: str,
 def _probe_steps(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
                  rdefs: list[str], gdefs: list[str], prelude: list[str],
                  unfold_extra: tuple[str, ...], inv_body: str, rns: str, gns: str,
-                 ns: str, workdir, timeout: float = 7200) -> tuple[list[str], dict, list[str]]:
+                 ns: str, workdir, round_index: int,
+                 timeout: float = 7200) -> tuple[list[str], dict, list[str]]:
     """Prove the map's step lemmas, one small Lean file per group, under `inv`.
 
     Returns `(failing group files, counterexample assignments, report lines)`.
-    `bv_decide`'s counterexamples are real for the lemma as stated; the caller
-    turns the ones that name an unseen register value into new candidates."""
+    Assignments from `bv_decide`, including potentially spurious ones, only
+    guide candidate selection. The final proof checks every obligation."""
     from asiclib import tools
-    if workdir:
-        work = Path(workdir).resolve() / "invariant"
-        work.mkdir(parents=True, exist_ok=True)
-    else:
-        work = Path(tempfile.mkdtemp(prefix="asiclib-probe-"))
+    work = Path(workdir).resolve() / "invariant"
+    work.mkdir(parents=True, exist_ok=True)
     probe_ns = f"{rns}.Probe"
-    # decoder/probe defs live in this file's own namespace, not `ns`
+    # Decoder definitions live in the probe namespace rather than the bundle's.
     extra = [f"{probe_ns}.{n[len(ns) + 1:]}" if n.startswith(ns + ".") else n
              for n in unfold_extra]
     unfold = ", ".join(["abs", "inv"] + list(rdefs) + list(gdefs) + extra)
-    header = _probe_header(rtl, matches, rtext, gtext, prelude, inv_body, rns, gns, probe_ns)
     chunks = _group_chunks(matches)
-    skipped = max(0, len(chunks) - MAX_PROBE_GROUPS)
+    skipped = max(0, len(chunks) - MAX_PROBE_GROUPS) if MAX_PROBE_GROUPS > 0 else 0
     if skipped:
         chunks = chunks[:MAX_PROBE_GROUPS]
+    if not chunks:
+        return [], {}, []
+
+    lake, lean_root = tools.require("lake"), tools.lean_root()
+    module = "ASIClibNetlistProbeModel"
+    if round_index == 0:
+        model_src = work / f"{module}.lean"
+        model_src.write_text("\n".join(_probe_model(rtl, matches, rtext, gtext, prelude,
+                                                   rns, gns, probe_ns)), encoding="utf-8")
+        try:
+            compiled = tools.run([lake, "env", "lean", "-R", work,
+                                  "-o", model_src.with_suffix(".olean"), model_src],
+                                 lean_root, timeout=timeout)
+        except (OSError, TimeoutExpired) as exc:
+            return [model_src.name], {}, [f"{model_src.name}: {exc}"]
+        model_src.with_suffix(".log").write_text(compiled.stdout, encoding="utf-8")
+        if compiled.returncode != 0:
+            return [model_src.name], {}, [f"{model_src.name}: compilation failed; see its log"]
+
+    header = [f"import {module}", ""] + _PROBE_OPTIONS + [
+        f"namespace {probe_ns}", "", "open ASIClib", "",
+        f"def inv (s : {rns}.State) : Bool :=", f"  {inv_body}", "",
+    ]
     files: list[Path] = []
     for index, chunk in chunks:
-        src = work / f"Probe{index}.lean"
+        src = work / f"Probe{round_index}_{index}.lean"
         src.write_text("\n".join(header + _probe_lemma(chunk, index, rns, gns, unfold)
                                  + [f"end {probe_ns}", ""]), encoding="utf-8")
         files.append(src)
-    lake = tools.require("lake")
+    lean_path = os.pathsep.join(filter(None, [str(work), os.environ.get("LEAN_PATH")]))
 
     def one(src: Path):
         try:
-            return src, tools.run([lake, "env", "lean", src], tools.lean_root(),
-                                  timeout=min(timeout, PROBE_TIMEOUT))
-        except Exception as exc:  # a timeout is a failed probe, never a proof
+            result = tools.run([lake, "env", "lean", src], lean_root,
+                               timeout=min(timeout, PROBE_TIMEOUT),
+                               env_overrides={"LEAN_PATH": lean_path})
+        except (OSError, TimeoutExpired) as exc:
+            src.with_suffix(".log").write_text(str(exc), encoding="utf-8")
             return src, exc
+        src.with_suffix(".log").write_text(result.stdout, encoding="utf-8")
+        return src, result
 
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=max(1, PROBE_WORKERS)) as pool:
         results = list(pool.map(one, files))
     failing, cex, report = [], {}, []
     if skipped:
-        report.append(f"probed the first {MAX_PROBE_GROUPS} groups; {skipped} not probed this round")
+        report.append(f"probe limit: {skipped} groups left to the final bundle")
     for src, res in results:
         if isinstance(res, Exception):
             failing.append(src.name)
@@ -1232,18 +1269,16 @@ def _guidance_candidates(rtl: Model, cex: dict[str, tuple[int, int]],
     return out
 
 
-def _needs_guidance(rtl: Model, values: dict[str, set[int]] | None) -> bool:
+def _needs_guidance(rtl: Model, matches: list[FlopMatch],
+                    values: dict[str, set[int]] | None) -> bool:
     """Whether there is a register whose reachable set is proper but too wide
     for a proactive candidate (9..`VALUE_SET_GUIDED_WIDTH` bits). Then the
     step-lemma probes are worth running even with no candidate yet."""
-    if not values:
+    if not VALUE_SETS_ENABLED or not values:
         return False
-    for v in rtl.states:
-        if VALUE_SET_MAX_WIDTH < v.width <= VALUE_SET_GUIDED_WIDTH:
-            reach = values.get(v.name) or set()
-            if 0 < len(reach) < 1 << v.width:
-                return True
-    return False
+    covered = {reg for reg, _ in _covered_bits(rtl, matches)}
+    return any(v.name in covered and VALUE_SET_MAX_WIDTH < v.width <= VALUE_SET_GUIDED_WIDTH
+               and 0 < len(values.get(v.name, ())) <= VALUE_SET_MAX_CARD for v in rtl.states)
 
 
 def _search_invariant(rtl: Model, matches: list[FlopMatch], tra: Traces,
@@ -1251,7 +1286,7 @@ def _search_invariant(rtl: Model, matches: list[FlopMatch], tra: Traces,
                       rdefs: list[str], gdefs: list[str], prelude: list[str],
                       unfold_extra: tuple[str, ...], rns: str, gns: str, ns: str,
                       workdir, steps: bool, timeout: float = 7200
-                      ) -> tuple[str | None, list[str]]:
+                      ) -> tuple[list[Candidate], list[str]]:
     """Propose, Houdini-filter, then *probe the actual step lemmas* and feed
     their counterexamples back as value-set candidates. Bounded by
     `MAX_SEARCH_ROUNDS`; every candidate is still Lean-proved."""
@@ -1259,25 +1294,24 @@ def _search_invariant(rtl: Model, matches: list[FlopMatch], tra: Traces,
     base: list[Candidate] = []
     tested: set[str] = set()
     report: list[str] = []
-    inv_body: str | None = None
-    if steps and not cands and not (PROBE_EMPTY or _needs_guidance(rtl, values)):
-        return None, report
+    if steps and (not VALUE_SETS_ENABLED or not (cands or PROBE_EMPTY
+                                                or _needs_guidance(rtl, matches, values))):
+        steps = False
     for rnd in range(MAX_SEARCH_ROUNDS + 1):
         fresh = [c for c in cands if c.desc not in tested]
         if fresh:
-            inv_body, alive = _houdini(rtl, rns, rtext, rdefs, fresh, workdir, ns,
-                                       timeout=timeout, base=base)
+            alive = _houdini(rns, rtext, rdefs, fresh, workdir, ns,
+                             timeout=timeout, base=tuple(base))
             tested |= {c.desc for c in fresh}
             base += [c for c in alive if c.desc not in {b.desc for b in base}]
             report.append(f"round {rnd}: {len(fresh)} candidate(s) on the RTL model, "
                           f"{len(alive)} kept; invariant now {len(base)} constraint(s)")
-        inv_body = _conjunction(base) if base else None
         if not steps or rnd >= MAX_SEARCH_ROUNDS:
             break
         failing, cex, logs = _probe_steps(rtl, matches, rtext, gtext, rdefs, gdefs,
-                                          prelude, unfold_extra, inv_body or "true", rns, gns,
-                                          ns, workdir, timeout)
-        report.append(f"round {rnd}: {len(failing)} step group(s) failed; "
+                                          prelude, unfold_extra, _conjunction(base) or "true", rns, gns,
+                                          ns, workdir, rnd, timeout)
+        report.append(f"round {rnd}: {len(failing)} step probe(s) failed; "
                       f"{len(cex)} RTL register value(s) in counterexamples")
         report += logs
         if not failing:
@@ -1287,7 +1321,7 @@ def _search_invariant(rtl: Model, matches: list[FlopMatch], tra: Traces,
         if not new:
             break
         cands += new
-    return inv_body, report
+    return base, report
 
 
 def _flop_defs(rtl: Model, matches: list[FlopMatch], rns: str,
@@ -1321,11 +1355,6 @@ def _flop_defs(rtl: Model, matches: list[FlopMatch], rns: str,
     return prelude, unfold
 
 
-def _abs_lines(rtl: Model, matches: list[FlopMatch], rns: str, gns: str) -> list[str]:
-    return [f"def abs (s : {rns}.State) : {gns}.State :=",
-            emit_lean._record([(m.field, _expr(rtl, m)) for m in matches], f"{gns}.State"), ""]
-
-
 def build_pair(design: Design, name: str | None = None, workdir=None):
     # memory read registers stay flip-flops, as in a netlist whose ROMs became logic
     rtl_net = elaborate(replace(design, cuts=[]), workdir, read_dff=False)
@@ -1357,12 +1386,15 @@ def generate(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist, rns: 
     prelude, unfold = _flop_defs(rtl, matches, rns, ens)
     inv_body, inv_count = None, 0
     if design is not None and cache.get("traces") is not None:
-        values = _rich_values(rtl, design, workdir, cache)
-        inv_body, report = _search_invariant(
-            rtl, matches, cache["traces"], values, rtext, gtext, rdefs, gdefs,
-            prelude, tuple(unfold), rns, gns, ens, workdir, search_steps)
-        cache["invariant_report"] = report
-        inv_count = (inv_body.count("==") + inv_body.count("!=")) if inv_body else 0
+        values, trace_notes = _rich_values(rtl, design, workdir, cache)
+        with (nullcontext(workdir) if workdir else tempfile.TemporaryDirectory(
+                prefix="asiclib-invariant-")) as invariant_work:
+            invariants, report = _search_invariant(
+                rtl, matches, cache["traces"], values, rtext, gtext, rdefs, gdefs,
+                prelude, tuple(unfold), rns, gns, ens, invariant_work, search_steps)
+        cache["invariant_report"] = trace_notes + report
+        inv_body = _conjunction(invariants) if invariants else None
+        inv_count = len(invariants)
     flipped = sum(m.inverted for m in matches)
     exprs = sum(m.defname is not None for m in matches)
     noun = "constraint" if inv_count == 1 else "constraints"
@@ -1397,10 +1429,11 @@ def prove(design: Design, workdir=None, matches: list[FlopMatch] | None = None
     bad = check_matches(matches, rtl, cache)
     if bad:
         m = bad[0]
-        msg = (f"{len(bad)} netlist flop(s) disagree with their proposed RTL value over {SIG_CYCLES} "
-               f"random cycles (the value trace pre-check), e.g. {m.field} vs {m.reg}"
+        traced = len(cache["traces"].rt)
+        msg = (f"{len(bad)} netlist flop(s) disagree with their proposed RTL value over {traced} "
+               f"cycles (the value trace pre-check), e.g. {m.field} vs {m.reg}"
                + (f" bit {m.bit}" if m.net is None and m.decoder is None else "")
-               + ": the state map is wrong, so the netlist really is different")
+               + ": the proposed state map disagrees on the trace")
         return matches, ProofResult(False, len(matches), len(rtl.outputs), 0.0, msg, "rtl_eq_netlist",
                                     "flops")
     g = generate(rtl, rtl_net, gate, gate_net, f"GlCheck.{rtl.name}", matches=matches,
@@ -1416,5 +1449,6 @@ def prove(design: Design, workdir=None, matches: list[FlopMatch] | None = None
     ok = result.returncode == 0 and "error" not in result.stdout
     report = cache.get("invariant_report") or []
     notes = "\n".join(f"  invariant: {line}" for line in report)
-    return matches, ProofResult(ok, len(matches), len(rtl.outputs), dt, result.stdout, "rtl_eq_netlist",
+    label = "rtl_eq_netlist" if init_matches(rtl, gate, matches) else "rtl_eq_netlist_from"
+    return matches, ProofResult(ok, len(matches), len(rtl.outputs), dt, result.stdout, label,
                                 "flops", notes=notes)

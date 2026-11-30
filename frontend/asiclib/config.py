@@ -30,6 +30,7 @@ ICGx1_ASAP7_75t_R = { clock = "CLK", enable = ["ENA", "SE"], gated = "GCLK" }
 sources = ["gl/top.v"]
 liberty = ["lib/cells.lib"]     # cell meaning: `function` and `ff` groups
 top = "counter"                 # optional; default [design] top
+stimulus = "netlist_stimulus.txt" # optional; input vectors for matching state
 
 [interfaces.out]                # standard handshakes on the ports (asiclib.protocols)
 protocol = "valid_ready"        # or "req_ack"
@@ -80,6 +81,7 @@ class Design:
     interfaces: list = field(default_factory=list)          # asiclib.protocols.Interface
     check: dict = field(default_factory=dict)               # [check] options
     wrapped: str | None = None    # the top is a generated monitor around this instance of the design
+    netlist_stimulus: Path | None = None
 
 
 def _expand(root: Path, patterns: list[str]) -> list[Path]:
@@ -112,6 +114,12 @@ def load(path: str | Path) -> Design:
     if unknown:
         raise ASIClibError(f"{path}: unknown sections {sorted(unknown)}")
     clock_ports = _clocks(path, data.get("clock", {}))
+    netlist = data.get("netlist", {})
+    if not isinstance(netlist, dict):
+        raise ASIClibError(f"{path}: [netlist] must be a table")
+    stimulus = netlist.get("stimulus")
+    if stimulus is not None and (not isinstance(stimulus, str) or not stimulus):
+        raise ASIClibError(f"{path}: [netlist] stimulus must be a file path")
     return Design(
         name=design.get("name", design["top"]),
         top=design["top"],
@@ -125,9 +133,10 @@ def load(path: str | Path) -> Design:
         reset_active_low=bool(data.get("reset", {}).get("active_low", True)),
         cuts=list(data.get("cuts", {}).get("modules", [])),
         blackboxes=list(data.get("blackboxes", {}).get("modules", [])),
-        netlist=_expand(root, list(data.get("netlist", {}).get("sources", []))),
-        liberty=_expand(root, list(data.get("netlist", {}).get("liberty", []))),
-        netlist_top=data.get("netlist", {}).get("top"),
+        netlist=_expand(root, list(netlist.get("sources", []))),
+        liberty=_expand(root, list(netlist.get("liberty", []))),
+        netlist_top=netlist.get("top"),
+        netlist_stimulus=root / stimulus if stimulus is not None else None,
         synthesis=bool(design.get("synthesis", True)),
         clock_gates=_clock_gates(path, data.get("clock_gates", {})),
         interfaces=protocols.parse(path, data.get("interfaces", {})),

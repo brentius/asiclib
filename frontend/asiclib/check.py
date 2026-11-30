@@ -205,7 +205,8 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
         from asiclib import netlist_eq
         matches, r = netlist_eq.prove(design, work / "netlist")
         return Step("netlist", PASS if r.ok else FAIL,
-                    f"{len(matches)} flops matched; " + _first_line(r.render()), r.seconds, r.log)
+                    f"{len(matches)} flops matched; " + _first_line(r.render()), r.seconds,
+                    "\n\n".join(part for part in (r.notes, r.log) if part))
 
     def do_equiv() -> Step:
         others = opts.get("equiv", [])

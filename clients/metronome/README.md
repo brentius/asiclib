@@ -20,8 +20,8 @@ ASIClib's `System`/`BoundedRefines`.
 | state matching with RTL expressions | all 3,157 matched: 3,127 RTL register bits and 30 RTL expressions (the ROM-retimed flops) |
 | `rtl_eq_netlist` | **FAILED** in Lean (63 min, stopped at 100 errors). Diagnosis below |
 
-**Why the proof failed.** Every one of the 110 captured failures is `bv_decide` reporting a *potentially
-spurious* counterexample, never a real one. Two causes:
+**Why the November 28 proof failed.** `bv_decide` reported potentially
+spurious counterexamples. The failures exposed two issues:
 
 1. Tactic: the ROM lookups are `$shiftx` on a 320-bit constant, which `cells_simp` turned
    into `setWidth (max 5 320)`, a width `bv_decide` cannot bit-blast. Separately, a `$pmux` on the RTL
@@ -31,11 +31,20 @@ spurious* counterexample, never a real one. Two causes:
    equal to the RTL only on *reachable* states. It merged two identical reset synchronisers
    (top `rst_m`/`rst_q` and `u_cfg.rst_m`/`rst_s`), and it re-encoded the host FSM `u_host.st` as
    one-hot while keeping the RTL bit names (`FSM_RECODE` in the LibreLane log). The fix,
-   register-correspondence invariants and decoder state maps, is in progress.
+   register-correspondence invariants and decoder state maps, is implemented.
 
-Random stimulus exercises the latch bank only lightly (writes go through the
-SPI host). A difftest driven by Metronome's cocotb host sequences, and
-re-proving its scenarios on the generated model, are the next steps. The
-RTL ≡ netlist proof needs the state map extended from RTL bits to RTL
-expressions ([docs/PLAN.md](../../docs/PLAN.md), "Netlists whose state is not
-RTL bits").
+## Rerun the v2 proof
+
+From the repository root, export the v2 RTL and point the design file at the
+matching LibreLane netlist and Liberty library. Generate the directed trace,
+then run the netlist check.
+
+```text
+python clients/metronome/v2_spi_stimulus.py .work/met2/spi_stimulus.txt
+asiclib netlist clients/metronome/metronome_v2_gl.toml --workdir .work/met2-proof
+```
+
+The trace sends valid SPI reads and writes and an invalid command so matching
+sees the host FSM and several configuration registers change. The generated
+Lean theorem still quantifies over every input stream. An earlier random trace
+left several candidate flop correspondences indistinguishable.

@@ -31,7 +31,7 @@ when every step is PASS or SKIP; publish `out/report.md`.
 | 5 | `prove` | the design has embedded `assert`s | every assertion holds on every cycle from `init`, under every stimulus that meets the top module's `assume`s. Theorem `always`, kernel-checked | 1 |
 | 6 | `interfaces` | `[interfaces]` is declared | every protocol rule the design owns holds on every cycle after reset, assuming the rules its environment owns. Theorem `always` on the monitored design | 1 |
 | 7 | `cuts` | `[cuts]` is declared | the composed model (cut modules as separate Lean models) equals the flat model. Theorem `composed_eq_flat` | 0 |
-| 8 | `netlist` | `[netlist]` is declared | the RTL and the gate-level netlist produce the same outputs under every stimulus, from power-on. Theorem `rtl_eq_netlist` | 0 |
+| 8 | `netlist` | `[netlist]` is declared | the RTL and gate-level netlist produce the same outputs under every stimulus from corresponding states (`rtl_eq_netlist_from`), or from both modelled power-on states if those correspond (`rtl_eq_netlist`) | 0 |
 | 9 | `equiv` | `[check] equiv` lists designs | each listed revision or view has the same outputs as this one, under every stimulus. Theorem `a_eq_b` | 0 |
 
 Statuses:
@@ -51,6 +51,13 @@ Statuses:
 
 Paths are relative to the file. Every section except `[design]` is optional.
 Unknown sections and keys are errors, so a typo cannot silently drop a check.
+
+`[netlist] stimulus` can supply directed inputs to distinguish state bits that
+look the same on random traffic. The file has a header of RTL input port names
+and one row of integer values per cycle. Omitted inputs are held at zero.
+Include reset cycles and traffic that activates the logic being matched. ASIClib
+compares the two traces starting on the fourth cycle. Lean still checks the
+equivalence theorem for every input stream.
 
 ```toml
 [design]
@@ -82,6 +89,7 @@ ICGx1_ASAP7_75t_R = { clock = "CLK", enable = ["ENA", "SE"], gated = "GCLK" }
 sources = ["gl/counter.v"]
 liberty = ["lib/cells.lib"]     # cell meaning from `function`, `ff` and `latch` groups
 top = "counter"                 # default [design] top
+stimulus = "netlist_stimulus.txt" # optional input vectors for matching state
 
 [interfaces.m_axis]             # one table per interface; see section 3
 protocol = "valid_ready"

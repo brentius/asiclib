@@ -49,6 +49,7 @@ def test_uart_example(tmp_path):
     design = config.load(REPO / "examples" / "uart_tx" / "design.toml")
     matches, result = netlist_eq.prove(design, tmp_path)
     assert result.ok, result.render()
+    assert result.label == "rtl_eq_netlist_from"
     assert [m.reg for m in matches if m.inverted] == ["tx"]   # resets to 1 on a clear-only flop
 
 

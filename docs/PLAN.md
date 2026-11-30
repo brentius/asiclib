@@ -380,20 +380,17 @@ The state map stays fixed; what changes is the hypothesis.
   at-most-one/one-hot sets for wider rings, and one constant-bit subcube per
   wide register (unused high bits). They join the copy equalities in the same
   Houdini loop, so a wrong value set is dropped, never trusted.
-- **Counterexample-guided search, in small Lean files.** A candidate value set
-  can only come from a trace; if the real obstruction is a value the trace
-  missed, the search reads it from `bv_decide` itself. When the surviving
-  invariant is known, `_search_invariant` proves the map's per-group step
-  lemmas (`_probe_steps`) in one self-contained Lean file per group, under
-  `inv s = true`, instead of re-running the 10 MB Metronome bundle. A failing
-  group's counterexample (`s.part1.u_host_st = 7#3`) is parsed, mapped back to
-  the RTL register, and — when the assigned value is not in the trace — turned
-  into a value-set candidate for that register and its same-named lanes. Kept
-  candidates are monotone across rounds (`base` stays assumed), so only the
-  new ones go through Houdini; the loop stops at `INVARIANT_ROUNDS` (default 3)
-  or when nothing new is proposed. Every round is reported on the proof result.
-  Each probe is exactly the group lemma the emitted file will prove, so a
-  passing probe is the same proof obligation at the same cost.
+- **Counterexample-guided search.** The search compiles the two models and
+  their state map once. It runs a small Lean file per group that imports the
+  shared model and checks a step obligation under `inv s = true`.
+  `bv_decide` assignments such as `s.part1.u_host_st = 7#3` can help locate
+  a register whose trace suggests a value-set candidate. Such assignments may
+  be spurious when the solver abstracts unsupported expressions. Lean checks
+  every candidate again through Houdini and checks the complete equivalence
+  theorem in the final bundle. The search stops when it has no new candidate
+  or reaches `ASICLIB_INVARIANT_ROUNDS` (default 3). All groups are probed by
+  default. `ASICLIB_MAX_PROBE_GROUPS` can limit search time, with the final
+  bundle still checking every group.
 - **Decoder state maps.** When a name-matched flop fails the value trace, it
   is matched to `R == k` for the register `R` its name points at
   (`u_host.st[3]` → `u_host.st == 3`), with `k` taken from the values the

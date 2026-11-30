@@ -22,10 +22,11 @@ self-contained.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from asiclib import config, netlist_eq, tools
+from asiclib import config, difftest, netlist_eq, tools
 
 REPO = Path(__file__).resolve().parents[2]
 LIB = REPO / "examples" / "lib" / "demo.lib"
@@ -219,6 +220,26 @@ def _design(tmp_path: Path, name: str, rtl: str, gl: str) -> config.Design:
     return d
 
 
+def test_netlist_uses_configured_stimulus_on_both_models(tmp_path, monkeypatch):
+    (tmp_path / "rtl.v").write_text(FSM_RTL, encoding="utf-8")
+    (tmp_path / "stim.txt").write_text("d\n0\n3\n2\n1\n", encoding="utf-8")
+    cfg = tmp_path / "design.toml"
+    cfg.write_text('[design]\ntop = "fsm3"\nsources = ["rtl.v"]\n'
+                   '[netlist]\nstimulus = "stim.txt"\n', encoding="utf-8")
+    design = config.load(cfg)
+    assert design.netlist_stimulus == tmp_path / "stim.txt"
+
+    def capture(model, rows, work):
+        assert rows == [[0], [3], [2], [1]]
+        return []
+
+    monkeypatch.setattr(difftest, "state_probe_trace",
+                        lambda model, rows, work, probes: (capture(model, rows, work), {}))
+    monkeypatch.setattr(difftest, "state_trace", capture)
+    model = SimpleNamespace(inputs=[SimpleNamespace(origin="d", width=2)])
+    netlist_eq._run_traces(model, model, {}, design, tmp_path)
+
+
 @needs_tools
 def test_merged_registers_need_reachable_state_invariant(tmp_path):
     design = _design(tmp_path, "merge", MERGE_RTL, MERGE_GL)
@@ -287,10 +308,17 @@ def test_unreachable_fsm_codes_need_a_value_set(tmp_path):
 
 
 @needs_tools
-def test_walking_zero_needs_a_value_set(tmp_path):
+def test_walking_zero_needs_a_value_set(tmp_path, monkeypatch):
     """The netlist's shift bit is `h[i] | h[i+1]`, which agrees with the RTL on
     the walking-zero reachable set only; `h ∈ V` is proposed from a rich trace
     and proved inductive."""
+    original = netlist_eq.invariant_candidates
+
+    def add_noninductive_candidate(rtl, matches, traces, values):
+        too_strong = netlist_eq._valueset_candidate(rtl, "h", [0], 8)
+        return [*original(rtl, matches, traces, values), too_strong]
+
+    monkeypatch.setattr(netlist_eq, "invariant_candidates", add_noninductive_candidate)
     design = _design(tmp_path, "walk", WALK_RTL, WALK_GL)
     matches, result = netlist_eq.prove(design, tmp_path / "w")
     assert result.ok, result.render()
@@ -300,6 +328,8 @@ def test_walking_zero_needs_a_value_set(tmp_path):
     # the walk: zero, then 0x80, 0xC0, ... 0xFF
     assert "h == 0#8" in text and "h == 128#8" in text and "h == 255#8" in text
     assert "inv s = true →" in text
+    invariant = text.split("def inv (s :", 1)[1].split("theorem inv_init", 1)[0]
+    assert "((s).h == 0#8)" not in invariant
 
 
 @needs_tools
@@ -328,6 +358,12 @@ def test_counterexample_guided_candidates(tmp_path, monkeypatch):
     assert "counterexample-guided" in result.notes
     text = (tmp_path / "w" / "GlCheck.lean").read_text(encoding="utf-8")
     assert "st == 0#3" in text and "st == 4#3" in text
+    search = tmp_path / "w" / "invariant"
+    assert (search / "ASIClibNetlistProbeModel.olean").is_file()
+    probes = list(search.glob("Probe*.lean"))
+    assert len(probes) > 1
+    assert all(probe.read_text(encoding="utf-8").startswith("import ASIClibNetlistProbeModel\n")
+               for probe in probes)
 
 
 @needs_tools
