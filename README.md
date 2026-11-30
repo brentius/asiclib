@@ -89,8 +89,10 @@ an existing `design.toml` unless given `--force`.
 
 ## Quick start
 
-The workflow, the `design.toml` format and what each PASS claims are in
-[docs/SPEC.md](docs/SPEC.md).
+Start with the [UART verification tutorial](docs/TUTORIAL.md) to run a check
+and read the proof and report. The [specification](docs/SPEC.md) covers the
+full `design.toml` format and what each PASS claims. See the
+[changelog](CHANGELOG.md) for release history.
 
 Needs Python ≥ 3.11, Yosys (the OSS CAD Suite; `prove` also uses its `pono`) and Lean via elan.
 
@@ -108,6 +110,9 @@ asiclib netlist examples/uart_tx/design.toml     # RTL ≡ its gate-level netlis
 lake build                                       # the Lean library and smoke tests
 python -m pytest                                 # frontend tests
 ```
+
+Run `lake build` from the repository root, where `lakefile.toml` and
+`lean-toolchain` live.
 
 Run from a checkout without installing: `PYTHONPATH=frontend python -m asiclib …`,
 or install with `pip install .` / `pip install -e .`.
