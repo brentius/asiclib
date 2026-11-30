@@ -164,3 +164,120 @@ def test_interface_history_lives_in_its_clock(tmp_path):
         assert isinstance(tick, ir.Ref) and tick.space == "i"
         enable_ticks.add(tick.name)
     assert enable_ticks == set(model.tick_fields.values())
+
+
+# ---------------------------------------------------------------------------
+# Clock ratios (M6): `[clock] related` constrains ticks; free ticks stay default
+
+RATIO_TOGGLE = """
+module cdc_toggle (input clk_a, input clk_b, input req, output ack);
+  reg a_tog, seen, a_d1, a_d2, s1, s2;
+  initial begin a_tog = 0; seen = 0; a_d1 = 0; a_d2 = 0; s1 = 0; s2 = 0; end
+  always @(posedge clk_a) begin
+    if (req) begin a_tog <= ~a_tog; seen <= 1'b1; end
+    a_d1 <= a_tog;
+    a_d2 <= a_d1;
+  end
+  always @(posedge clk_b) begin
+    s1 <= a_tog;
+    s2 <= s1;
+  end
+  assign ack = s2;
+  always @* assert (ack == a_d2);   // holds only at a 1:1 aligned ratio
+endmodule
+"""
+
+RATIO_COUNTERS = """
+module ratio2 (input clk_fast, input clk_slow, output [1:0] f_cnt, output s_cnt);
+  reg [1:0] f; reg s;
+  initial begin f = 0; s = 0; end
+  always @(posedge clk_fast) f <= f + 2'd1;
+  always @(posedge clk_slow) s <= s + 1'b1;
+  assign f_cnt = f; assign s_cnt = s;
+  always @* assert (s == f[1]);   // holds only under a 2:1 aligned ratio
+endmodule
+"""
+
+
+def _ratio_design(tmp_path: Path, tag: str, top: str, text: str,
+                  relations: list[dict]) -> config.Design:
+    src = tmp_path / f"{tag}.v"
+    src.write_text(text, encoding="utf-8")
+    d = config.from_files(top, [str(src)])
+    d.clock_ports = ["clk_fast", "clk_slow"] if "clk_fast" in text else ["clk_a", "clk_b"]
+    d.clock = d.clock_ports[0]
+    d.clock_relations = list(relations)
+    return d
+
+
+@needs_tools
+def test_ratio_1_1_makes_ratio_dependent_assertion_provable(tmp_path):
+    """`ack == a_d2` is refuted on free ticks and proved once the clocks are
+    declared to tick together (`related`, ratio 1)."""
+    free = _ratio_design(tmp_path, "free", "cdc_toggle", RATIO_TOGGLE, [])
+    model = ir.build(elaborate(free, tmp_path / "fy"), free)
+    assert invariant.prove(model, tmp_path / "fp", timeout=180).status == "refuted"
+
+    tied = _ratio_design(tmp_path, "tied", "cdc_toggle", RATIO_TOGGLE,
+                         [{"fast": "clk_a", "slow": "clk_b", "ratio": 1}])
+    model = ir.build(elaborate(tied, tmp_path / "ty"), tied)
+    assert any("tick together" in a for a in model.assumptions)
+    assert [c.origin for c in model.assumes()] == ["clock ratio clk_a x1 (clk_a and clk_b tick together)"]
+    proof = invariant.prove(model, tmp_path / "tp", timeout=180)
+    assert proof.ok, proof.render()
+
+
+@needs_tools
+def test_ratio_2_1_counter_and_difftest(tmp_path):
+    """An integer ratio constrains the generated stimulus and the proof."""
+    d = _ratio_design(tmp_path, "r2", "ratio2", RATIO_COUNTERS,
+                      [{"fast": "clk_fast", "slow": "clk_slow", "ratio": 2}])
+    model = ir.build(elaborate(d, tmp_path / "y"), d)
+    counter = [v for v in model.states if v.aux]
+    assert len(counter) == 1 and counter[0].width == 1
+    assert [c.origin for c in model.assumes()] == \
+        ["clock ratio clk_fast x2 (clk_slow ticks once per 2 clk_fast ticks)"]
+    rows = difftest.stimulus(model, 300, 3)
+    indices = {sig.name: index for index, sig in enumerate(model.inputs)}
+    fast, slow = (indices[model.tick_fields[name]] for name in ("clk_fast", "clk_slow"))
+    fast_edges = 0
+    for row in rows:
+        fast_edges += row[fast]
+        assert row[slow] == int(row[fast] != 0 and fast_edges % 2 == 0)
+    assert fast_edges > 2
+    result = difftest.difftest(d, model, 300, 3, tmp_path / "diff")
+    assert result.ok, result.render()
+    proof = invariant.prove(model, tmp_path / "prove", timeout=180)
+    assert proof.ok, proof.render()
+
+
+def test_ratio_config_validation(tmp_path):
+    """`[clock] related` is parsed and validated fail-closed."""
+    def load(clock_section: str) -> config.Design:
+        path = tmp_path / "design.toml"
+        path.write_text(
+            f'[design]\ntop = "t"\nsources = ["t.v"]\n[clock]\n{clock_section}\n',
+            encoding="utf-8")
+        (tmp_path / "t.v").write_text("module t(input clk_a, input clk_b); endmodule")
+        return config.load(path)
+
+    d = load('ports = ["clk_a", "clk_b"]\nrelated = [{ fast = "clk_a", slow = "clk_b", ratio = 4 }]\n')
+    assert d.clock_relations == [{"fast": "clk_a", "slow": "clk_b", "ratio": 4}]
+
+    for bad, msg in [
+        ('ports = ["clk_a"]\nrelated = [{ fast = "clk_a", slow = "clk_b", ratio = 2 }]\n', "not in `ports`"),
+        ('ports = ["clk_a", "clk_b"]\nrelated = [{ fast = "clk_a", slow = "clk_a", ratio = 2 }]\n', "same clock"),
+        ('ports = ["clk_a", "clk_b"]\nrelated = [{ fast = "clk_a", slow = "clk_b", ratio = 0 }]\n',
+         "positive integer"),
+        ('ports = ["clk_a", "clk_b"]\nrelated = [{ fast = "clk_a", slow = "clk_b", ratio = 2 },'
+         ' { fast = "clk_a", slow = "clk_b", ratio = 3 }]\n', "more than one ratio"),
+        ('ports = ["clk_a", "clk_b"]\nrelated = [{ fast = "clk_a", slow = "clk_b", ratio = 2 },'
+         ' { fast = "clk_b", slow = "clk_a", ratio = 2 }]\n', "cycle"),
+    ]:
+        with pytest.raises(ASIClibError, match=msg):
+            load(bad)
+
+    d = load('ports = ["clk_a", "clk_b", "clk_c"]\nrelated = '
+             '[{ fast = "clk_b", slow = "clk_c", ratio = 3 }, '
+             '{ fast = "clk_a", slow = "clk_b", ratio = 2 }]\n')
+    assert [rel["slow"] for rel in d.clock_relations] == ["clk_b", "clk_c"]

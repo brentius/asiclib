@@ -53,10 +53,14 @@ class Result:
 def stimulus(model: Model, cycles: int, seed: int, reset: str | None = None,
              reset_active_low: bool = True, reset_cycles: int = 2) -> list[list[int]]:
     """Seeded random input vectors; a named reset is asserted first, then rarely.
-    In a multi-clock model every clock ticks during the reset cycles, then each
-    `tick_<clk>` is free."""
+    Independent clocks tick during the initial reset window and randomly after
+    it. Related clocks tick according to their declared ratios."""
     rng = random.Random(seed)
     ticks = set(model.tick_fields.values())
+    columns = {sig.name: idx for idx, sig in enumerate(model.inputs)}
+    ratios = [(columns[model.tick_fields[rel["fast"]]], columns[model.tick_fields[rel["slow"]]],
+               rel["ratio"]) for rel in model.clock_relations]
+    phases = [0] * len(ratios)
     rows = []
     for n in range(cycles):
         row = []
@@ -68,6 +72,11 @@ def stimulus(model: Model, cycles: int, seed: int, reset: str | None = None,
                 row.append(int(active != reset_active_low))
             else:
                 row.append(rng.getrandbits(sig.width) if sig.width else 0)
+        # Relations are ordered from their source clocks down. A derived tick
+        # can therefore be the source of another clock at the same instant.
+        for index, (fast, slow, ratio) in enumerate(ratios):
+            phases[index] = (phases[index] + row[fast]) % ratio
+            row[slow] = int(row[fast] and phases[index] == 0)
         rows.append(row)
     return rows
 

@@ -12,6 +12,7 @@ defines = { WIDTH = "8" }
 [clock]
 port = "clk"                    # one clock: optional, inferred when there is exactly one
 # ports = ["clk_a", "clk_b"]    # several independent clock domains
+# related = [{ fast = "clk_a", slow = "clk_b", ratio = 4 }]   # clk_a = 4 x clk_b, phase-aligned
 
 [reset]
 port = "rst_n"                  # optional
@@ -69,6 +70,7 @@ class Design:
     defines: dict[str, str] = field(default_factory=dict)
     clock: str | None = None
     clock_ports: list[str] = field(default_factory=list)  # every declared clock domain, in order
+    clock_relations: list[dict] = field(default_factory=list)  # [clock] related: {fast, slow, ratio}
     reset: str | None = None
     reset_active_low: bool = True
     cuts: list[str] = field(default_factory=list)
@@ -114,6 +116,7 @@ def load(path: str | Path) -> Design:
     if unknown:
         raise ASIClibError(f"{path}: unknown sections {sorted(unknown)}")
     clock_ports = _clocks(path, data.get("clock", {}))
+    clock_relations = resolve_clock_relations(path, data.get("clock", {}), clock_ports)
     netlist = data.get("netlist", {})
     if not isinstance(netlist, dict):
         raise ASIClibError(f"{path}: [netlist] must be a table")
@@ -129,6 +132,7 @@ def load(path: str | Path) -> Design:
         defines={str(k): str(v) for k, v in design.get("defines", {}).items()},
         clock=clock_ports[0] if clock_ports else None,
         clock_ports=clock_ports,
+        clock_relations=clock_relations,
         reset=data.get("reset", {}).get("port"),
         reset_active_low=bool(data.get("reset", {}).get("active_low", True)),
         cuts=list(data.get("cuts", {}).get("modules", [])),
@@ -167,7 +171,7 @@ def _clocks(path: Path, raw: dict) -> list[str]:
     """The declared clock domains: `port` for one, `ports` for several."""
     if not isinstance(raw, dict):
         raise ASIClibError(f"{path}: [clock] must be a table")
-    unknown = set(raw) - {"port", "ports"}
+    unknown = set(raw) - {"port", "ports", "related"}
     if unknown:
         raise ASIClibError(f"{path}: [clock] unknown keys {sorted(unknown)}")
     if "port" in raw and "ports" in raw:
@@ -185,6 +189,45 @@ def _clocks(path: Path, raw: dict) -> list[str]:
             raise ASIClibError(f"{path}: [clock] port must be a port name")
         return [port]
     return []
+
+
+def resolve_clock_relations(path: str | Path, raw: dict, clock_ports: list[str]) -> list[dict]:
+    """`[clock] related`: fixed integer ratios between clock domains (M6).
+
+    Each entry `{ fast, slow, ratio }` declares that `fast` has `ratio` rising
+    edges per rising edge of `slow`, phase-aligned (`slow` ticks on every
+    `ratio`-th `fast` tick). The free `tick_<clk>` semantics stays the default:
+    a clock named in no relation keeps its free tick input, and a relation only
+    constrains the named clocks through an added assumption (a phase counter in
+    the model)."""
+    if "related" not in raw:
+        return []
+    rels = raw["related"]
+    if not isinstance(rels, list) or not rels:
+        raise ASIClibError(f"{path}: [clock] related must be a non-empty list of tables")
+    pending = {}
+    for i, r in enumerate(rels):
+        if not isinstance(r, dict) or not {"fast", "slow", "ratio"} <= set(r):
+            raise ASIClibError(f"{path}: [clock] related[{i}] needs `fast`, `slow` and `ratio`")
+        fast, slow = str(r["fast"]), str(r["slow"])
+        ratio = r["ratio"]
+        if isinstance(ratio, bool) or not isinstance(ratio, int) or ratio < 1:
+            raise ASIClibError(f"{path}: [clock] related[{i}] `ratio` must be a positive integer")
+        if fast not in clock_ports or slow not in clock_ports:
+            raise ASIClibError(f"{path}: [clock] related[{i}] names clocks not in `ports` "
+                               f"({', '.join(clock_ports) or 'none declared'})")
+        if fast == slow:
+            raise ASIClibError(f"{path}: [clock] related[{i}] `fast` and `slow` are the same clock")
+        if slow in pending:
+            raise ASIClibError(f"{path}: [clock] related: clock {slow!r} has more than one ratio")
+        pending[slow] = {"fast": fast, "slow": slow, "ratio": ratio}
+    out = []
+    while pending:
+        ready = [slow for slow, relation in pending.items() if relation["fast"] not in pending]
+        if not ready:
+            raise ASIClibError(f"{path}: [clock] related contains a cycle ({', '.join(pending)})")
+        out.extend(pending.pop(slow) for slow in ready)
+    return out
 
 
 def _clock_gates(path: Path, raw: dict) -> dict[str, dict]:

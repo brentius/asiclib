@@ -71,6 +71,7 @@ synthesis = true                # define SYNTHESIS (default); false = the simula
 [clock]
 port = "clk"                    # one clock: optional, inferred when there is exactly one
 # ports = ["clk_a", "clk_b"]    # several independent clock domains
+# related = [{ fast = "clk_a", slow = "clk_b", ratio = 4 }]   # clk_a = 4 x clk_b, phase-aligned
 
 [reset]
 port = "rst_n"
@@ -135,6 +136,10 @@ interface clock. Use a monitor clock that observes each SCLK transition. The
 checks cover sampled levels and data stability across samples. Physical
 setup and hold timing still belongs to timing analysis.
 
+Protocol references are the [Arm APB specification](https://documentation-service.arm.com/static/64257f64314e245d086bc8b7),
+the [Arm AXI and ACE specification](https://documentation-service.arm.com/static/5f915b62f86e16515cdc3b1c),
+and [Analog Devices' SPI timing guide](https://www.analog.com/en/resources/app-notes/an-1248.html).
+
 Mechanism: `check` generates a monitor module, `asiclib_if_<top>`. It has the
 design's ports, the design as instance `asiclib_dut`, history registers, and
 the rules as `assert`/`assume`. That module goes through the same flow as
@@ -167,16 +172,34 @@ checked.
   Arbitrary interleavings and frequency ratios are therefore covered, which is
   sound for safety. A single-clock design keeps exactly the old model: no tick
   input, one edge per step, so existing generated files do not change.
-- **No clock relationship is assumed.** Ratios and phase are not modelled. A
-  property that only holds under a ratio must assert it as an `assume` on the
-  tick inputs, for example `assume (tick_clk_a == tick_clk_b)` in a formal
-  wrapper (`[clock] related` is out of scope). Without such an assumption the
-  property is checked against every interleaving, and one that needs the ratio
-  is REFUTED.
+- **Independent clocks by default.** Proofs cover every interleaving of the
+  tick inputs. A design can constrain interleavings with a formal `assume` or
+  with `[clock] related`.
+- **Clock ratios** (`[clock] related`). An entry `{ fast, slow, ratio }`
+  declares that `fast` has `ratio` rising edges per `slow` edge, phase-aligned
+  (`slow` ticks on every `ratio`-th `fast` tick; `ratio = 1` means they tick
+  together). The free `tick_<clk>` inputs are kept, and the declaration adds an
+  auxiliary phase counter to the model plus an `assume` tying `tick_slow` to
+  `tick_fast && counter == ratio - 1`. The counter starts at zero and keeps
+  counting through design reset. `prove` uses the assumption and `difftest`
+  generates ticks that satisfy it. Explicit stimulus files supply their own
+  ticks. Ratio chains must be acyclic, and each clock may be `slow` in at most
+  one ratio. With a declared ratio, `netlist`, `equiv` and `cuts` return an
+  unsupported-configuration error.
 - **Clock gates** stay per domain: a gated clock is its declared root clock with
   an enable, so a flip-flop on it takes D on a tick of the root clock exactly
   when the gate's enable was high. A latch on a gated clock is a register in the
   gate's root domain for the same reason.
+- **Level-sensitive latches.** A `$dlatch`/`$adlatch` whose enable is *not* a
+  clock gate is a general level-sensitive latch (the gated-clock case keeps the
+  tighter phase model above). It is transparent while its enable is asserted:
+  its output reads `en ? D : q` and its next value is the same, both read at the
+  cycle's evaluation instant (the pre-step state and current inputs, the same
+  instant outputs are sampled). An `$adlatch`'s asynchronous clear dominates
+  both. Both enable polarities are supported. A general latch is modelled in a
+  single-clock design; in a multi-clock design its enable waveform is not known
+  at the event level and it is rejected. A latch whose transparent value feeds
+  itself through combinational logic is a loop and is rejected.
 - **Initial state**: `init` gives each register its Verilog initial value, or
   zero when it has none. Proofs from `init` therefore speak about this power-on
   state. Properties meant to hold "after reset" must say so; interface rules
@@ -206,9 +229,11 @@ A PASS is only as good as:
 
 1. **The Yosys front end** (`read_verilog -sv`), because both the model and any
    Yosys-synthesised chip come from it. ASIClib rejects the front-end failure
-   modes it knows about: memories never written (dropped array writes), and
-   latches not driven from a declared clock gate. The difftest against iverilog
-   checks the rest on the stimulus it runs.
+   modes it knows about: memories never written (dropped array writes), and a
+   general level-sensitive latch in a multi-clock design (a latch on a declared
+   clock gate is modelled, and a general latch in one clock domain is
+   difftested). The difftest against iverilog checks the rest on the stimulus
+   it runs.
 2. **`ASIClib.Cells`**, the meaning of each Yosys cell, differentially tested
    against iverilog.
 3. **The emitter**, covered by the difftest.

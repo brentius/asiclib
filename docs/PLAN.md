@@ -46,7 +46,7 @@ RTL ──Yosys (fixed recipe, hashed)──▶ netlist JSON ──emitter──
 | **M3** | Cuts (`keep_hierarchy`), generated wiring, and a proof that `composed_eq_flat` | **done** |
 | **M4** | Invariant certificates (PDR → Lean), plus contracts between cuts | **done** |
 | **M5** | Tier-0 equivalence: gate-level netlists with Liberty-derived cells, RTL ≡ netlist | **done** |
-| **M6** | Tier-1 assertions and interface protocols; latches and multiple clocks (an event-level model) | in progress: clock gates, latches on gated clocks, interface protocols (`valid_ready`, `req_ack`, `apb`, `axi_lite`, `spi`), multiple clock domains; open: other latches |
+| **M6** | Tier-1 assertions and interface protocols, latches and multiple clocks | Clock gates, level-sensitive latches, independent and related clock domains, `valid_ready`, `req_ack`, APB, AXI-Lite and SPI. Set/reset latches and flops remain open. |
 | **M7** | Validation: an unrelated small design end to end; Metronome as a client (its RTL ≡ LibreLane netlist, its scenarios re-proved on the generated model) | in progress: ns_mu v3 core: synthesis ≡ simulation proved; real-data difftest found a silent Yosys front-end bug in its RTL, and with a one-line workaround the model matches the bit-exact reference ([clients/ns_mu](../clients/ns_mu/README.md)); Metronome v4.0 modelled (latches) and difftested; RTL ≡ netlist open for both ([clients/metronome](../clients/metronome/README.md)) |
 
 ## Cuts (M3)
@@ -278,10 +278,15 @@ otherwise.
   design emits exactly the old model (no tick input), so all existing generated
   files are unchanged; `examples/rr_arbiter` and `examples/uart_tx` are byte
   identical.
-- **No ratio assumption.** A property that only holds under a clock ratio is
-  REFUTED on the free ticks; the design (or a formal wrapper) can assume the
-  ratio on the tick inputs. A `[clock] related` convenience is left out of
-  scope.
+- **No ratio assumption (the default).** A property that only holds under a
+  clock ratio is REFUTED on the free ticks; the design (or a formal wrapper) can
+  assume the ratio on the tick inputs.
+- **Declared ratios.** `[clock] related = [{ fast, slow, ratio }]` requires a
+  slow tick on every `ratio`-th fast tick. `ratio = 1` ties the two tick inputs.
+  A phase counter and an `assume` express this in the model. Differential tests
+  generate matching ticks, including for acyclic chains of ratios. The 1:1
+  and 2:1 proof regressions check properties that fail with independent clocks.
+  `netlist`, `equiv` and `cuts` reject declared ratios.
 - **Downstream.** `prove`/IC3 sees the ticks as ordinary BTOR2 inputs.
   `difftest` raises the selected clocks together and then lowers them each
   step. `reset` keeps ticks free (so an asynchronous reset still proves its
@@ -295,8 +300,35 @@ otherwise.
   synchroniser invariant, refutes one that needs a fixed ratio, and rejects a
   flop on an undeclared clock.
 
-Still open for latches in M6 are latches outside gated clocks, set/reset
-latches, and set/reset flops.
+Still open for latches in M6 are set/reset latches (`$dlatchsr`/`$sr`) and
+set/reset flops (`$dffsr`, `$dffsre`, `$aldff`).
+
+## General level-sensitive latches (M6, part 5)
+
+A latch whose enable is **not** a clock gate — the common RTL latch from an
+incomplete `always @*`, or a Liberty `latch` group used transparently — is now
+modelled as a general level-sensitive latch. Unlike the gated-clock case (whose
+enable is a clock, so `D` must come straight from flip-flops and the latch
+closes on the clock's falling edge), a general latch's enable is an ordinary
+combinational signal that is stable within a cycle, so at the cycle's
+evaluation instant it is simply transparent:
+
+- **Output reads `en ? D : q`** — a transparent latch passes its input through
+  in the same cycle, which is what iverilog samples at the model's sampling
+  point.
+- **Next value is the same `en ? D : q`**; the latch holds when its enable is
+  deasserted.
+- **Both enable polarities** are supported (`EN_POLARITY = 0` inverts the
+  enable); an `$adlatch`'s asynchronous clear dominates both output and next.
+- **Rejected, fail-closed:** a general latch in a multi-clock design (its
+  enable waveform is not known at the event level), and a latch whose
+  transparent value feeds itself through combinational logic (a combinational
+  loop, caught by the topological order check). Set/reset latches stay
+  unsupported.
+
+`frontend/tests/test_latches.py` difftests general latches (transparent-high,
+transparent-low, async clear, and one fed by logic) against iverilog, and
+rejects the loop and multi-clock cases.
 
 ## Netlists whose state is not RTL bits
 

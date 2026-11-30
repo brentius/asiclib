@@ -79,6 +79,8 @@ def init_matches(a: Model, b: Model, matches: list[RegMatch]) -> bool:
 
 
 def build_pair(da: Design, db: Design, workdir=None) -> tuple[Model, Model]:
+    if da.clock_relations or db.clock_relations:
+        raise ASIClibError("clock ratios ([clock] related) are not supported in revision equivalence yet")
     a = build(elaborate(replace(da, cuts=[]), Path(workdir) / "a" if workdir else None), da)
     b = build(elaborate(replace(db, cuts=[]), Path(workdir) / "b" if workdir else None), db, a.name)
     check_io(a, b)

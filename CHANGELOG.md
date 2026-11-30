@@ -9,6 +9,8 @@
   a generator for SPI traffic that exercises its host FSM.
 - Added APB transfer checks, per-channel AXI-Lite stall checks, and sampled
   SPI framing and data-stability checks.
+- Model feed-forward level-sensitive latches in single-clock designs. Declared
+  integer clock ratios constrain proofs and generated differential-test stimuli.
 - Check the latest OSS CAD Suite nightly weekly and on demand. Push and pull
   request CI continue to use the pinned build.
 - Added a tutorial for verifying the UART example and inspecting its Lean proof.
