@@ -33,7 +33,7 @@ top = "counter"                 # optional; default [design] top
 stimulus = "netlist_stimulus.txt" # optional; input vectors for matching state
 
 [interfaces.out]                # standard handshakes on the ports (asiclib.protocols)
-protocol = "valid_ready"        # or "req_ack"
+protocol = "valid_ready"        # or "req_ack", "apb", "axi_lite", "spi"
 role = "source"                 # the design drives valid/data ("sink": it drives ready)
 valid = "o_valid"
 ready = "o_ready"

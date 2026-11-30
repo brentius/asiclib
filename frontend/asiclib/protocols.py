@@ -15,6 +15,48 @@ protocol = "req_ack"         # four-phase: (req, ack) goes 00 -> 10 -> 11 -> 01 
 role = "source"              # the design drives req; "sink": it drives ack
 req = "dma_req"
 ack = "dma_ack"
+
+[interfaces.cfg]
+protocol = "apb"             # AMBA APB: setup -> access -> complete
+role = "master"              # the design drives psel/penable/pwrite/paddr/pwdata
+psel = "p_psel"
+penable = "p_penable"
+pwrite = "p_pwrite"
+paddr = "p_addr"
+pwdata = "p_wdata"
+pready = "p_ready"
+prdata = "p_rdata"
+
+[interfaces.ctrl]
+protocol = "axi_lite"        # AMBA AXI4-Lite: five independent valid/ready channels
+role = "manager"             # drives aw/w/ar valid+payload and b/r ready
+awaddr = "m_awaddr"
+awvalid = "m_awvalid"
+awready = "m_awready"
+wdata = "m_wdata"
+wstrb = "m_wstrb"
+wvalid = "m_wvalid"
+wready = "m_wready"
+bresp = "m_bresp"
+bvalid = "m_bvalid"
+bready = "m_bready"
+araddr = "m_araddr"
+arvalid = "m_arvalid"
+arready = "m_arready"
+rdata = "m_rdata"
+rresp = "m_rresp"
+rvalid = "m_rvalid"
+rready = "m_rready"
+
+[interfaces.flash]
+protocol = "spi"             # SPI framing and idle polarity; mode 0..3 via cpol/cpha
+role = "controller"          # the design drives sclk/cs_n/mosi; "peripheral": miso
+cpol = 0                     # sclk idle level
+cpha = 0                     # sampling edge (0: leading, 1: trailing)
+sclk = "spi_sclk"
+cs_n = "spi_cs_n"            # active-low chip select
+mosi = "spi_mosi"
+miso = "spi_miso"
 ```
 
 `wrap` writes a monitor module around the design: the design's ports, the
@@ -33,6 +75,21 @@ Rules (prev = the previous cycle, both cycles out of reset):
 * req_ack: `req` stays high from 10 (until ack) and stays low from 01 (until
   ack drops); `ack` stays low from 00 and stays high from 11. `req` rules are
   owned by the req side, `ack` rules by the ack side.
+* apb: `PENABLE -> PSEL`; `PENABLE` holds while `PREADY` is low; `PSEL`,
+  `PADDR`, `PWRITE` and `PWDATA` are stable for the whole transfer (from
+  setup until `PENABLE && PREADY`). Owned by the master. A `role = "slave"`
+  interface drives `pready`/`prdata` and asserts no rule: the slave's
+  read-data correctness and response latency are functional, not per-cycle
+  safety, and the master's rules become its assumptions.
+* axi_lite: each of the five channels (aw, w, b, ar, r) is an independent
+  valid/ready handshake with the same stall rule as valid_ready: after a
+  stall the channel's `valid` stays high and its payload is unchanged. Owned
+  by the channel's source (manager for aw/w/ar, subordinate for b/r). No
+  ordering between channels is asserted.
+* spi: the controller holds `sclk` at its idle level (`cpol`) whenever `cs_n`
+  is high, and asserts `cs_n` only while `sclk` is idle. Owned by the
+  controller. `cpha` selects the sampling edge; the serial MOSI/MISO data
+  timing relative to `sclk` edges is out of scope for this per-cycle monitor.
 """
 
 from __future__ import annotations
@@ -45,10 +102,69 @@ from asiclib.netlist import Netlist
 
 DUT = "asiclib_dut"
 
+
+@dataclass(frozen=True)
+class Protocol:
+    """The static shape of one interface protocol.
+
+    `keys` are the signal keys of `design.toml` (in a canonical order);
+    `roles` says which keys each role drives (the rest are driven by the
+    environment); `ctrl` are the 1-bit control signals that must be single
+    ports of width 1; `extra` are non-signal configuration keys; `channels`
+    lists the valid/ready handshakes as `(label, valid, ready, payload_keys)`.
+    """
+
+    keys: tuple[str, ...]
+    roles: dict[str, tuple[str, ...]]
+    ctrl: frozenset[str] = frozenset()
+    extra: frozenset[str] = frozenset()
+    channels: tuple[tuple[str, str, str, tuple[str, ...]], ...] = ()
+
+
 PROTOCOLS = {
-    # protocol: (signal keys, {role: keys the design drives})
-    "valid_ready": (("valid", "ready", "data"), {"source": ("valid", "data"), "sink": ("ready",)}),
-    "req_ack": (("req", "ack"), {"source": ("req",), "sink": ("ack",)}),
+    "valid_ready": Protocol(
+        ("valid", "ready", "data"),
+        {"source": ("valid", "data"), "sink": ("ready",)},
+        frozenset({"valid", "ready"}),
+        channels=(("", "valid", "ready", ("data",)),),
+    ),
+    "req_ack": Protocol(
+        ("req", "ack"),
+        {"source": ("req",), "sink": ("ack",)},
+        frozenset({"req", "ack"}),
+    ),
+    "apb": Protocol(
+        ("psel", "penable", "pwrite", "paddr", "pwdata", "pready", "prdata"),
+        {"master": ("psel", "penable", "pwrite", "paddr", "pwdata"),
+         "slave": ("pready", "prdata")},
+        frozenset({"psel", "penable", "pwrite", "pready"}),
+    ),
+    "axi_lite": Protocol(
+        ("awaddr", "awvalid", "awready",
+         "wdata", "wstrb", "wvalid", "wready",
+         "bresp", "bvalid", "bready",
+         "araddr", "arvalid", "arready",
+         "rdata", "rresp", "rvalid", "rready"),
+        {"manager": ("awaddr", "awvalid", "wdata", "wstrb", "wvalid",
+                     "araddr", "arvalid", "bready", "rready"),
+         "subordinate": ("awready", "wready", "bresp", "bvalid",
+                         "arready", "rdata", "rresp", "rvalid")},
+        frozenset({"awvalid", "awready", "wvalid", "wready", "bvalid", "bready",
+                   "arvalid", "arready", "rvalid", "rready"}),
+        channels=(
+            ("aw", "awvalid", "awready", ("awaddr",)),
+            ("w", "wvalid", "wready", ("wdata", "wstrb")),
+            ("b", "bvalid", "bready", ("bresp",)),
+            ("ar", "arvalid", "arready", ("araddr",)),
+            ("r", "rvalid", "rready", ("rdata", "rresp")),
+        ),
+    ),
+    "spi": Protocol(
+        ("sclk", "cs_n", "mosi", "miso"),
+        {"controller": ("sclk", "cs_n", "mosi"), "peripheral": ("miso",)},
+        frozenset({"sclk", "cs_n", "mosi", "miso"}),
+        extra=frozenset({"cpol", "cpha"}),
+    ),
 }
 
 
@@ -59,6 +175,7 @@ class Interface:
     role: str
     signals: dict[str, list[str]] = field(default_factory=dict)  # key -> port names
     clock: str | None = None  # the domain the monitor samples this interface on
+    params: dict[str, int] = field(default_factory=dict)  # protocol parameters (cpol, cpha)
 
     def one(self, key: str) -> str:
         return self.signals[key][0]
@@ -74,18 +191,26 @@ def parse(path, raw: dict) -> list[Interface]:
         proto = spec.get("protocol")
         if proto not in PROTOCOLS:
             raise ASIClibError(f"{where}: protocol must be one of {sorted(PROTOCOLS)}, not {proto!r}")
-        keys, roles = PROTOCOLS[proto]
+        p = PROTOCOLS[proto]
         role = spec.get("role")
-        if role not in roles:
-            raise ASIClibError(f"{where}: role must be one of {sorted(roles)}, not {role!r}")
-        unknown = set(spec) - {"protocol", "role", "clock", *keys}
+        if role not in p.roles:
+            raise ASIClibError(f"{where}: role must be one of {sorted(p.roles)}, not {role!r}")
+        unknown = set(spec) - {"protocol", "role", "clock", *p.keys, *p.extra}
         if unknown:
             raise ASIClibError(f"{where}: unknown keys {sorted(unknown)}")
         clock = spec.get("clock")
         if clock is not None and (not isinstance(clock, str) or not clock):
             raise ASIClibError(f"{where}: `clock` is one port name")
+        params = {}
+        for key in p.extra:
+            if key not in spec:
+                raise ASIClibError(f"{where}: needs `{key}` (0 or 1)")
+            value = spec[key]
+            if not isinstance(value, int) or value not in (0, 1):
+                raise ASIClibError(f"{where}: `{key}` must be 0 or 1, not {value!r}")
+            params[key] = value
         signals = {}
-        for key in keys:
+        for key in p.keys:
             if key not in spec:
                 raise ASIClibError(f"{where}: needs `{key}`")
             value = spec[key]
@@ -94,7 +219,7 @@ def parse(path, raw: dict) -> list[Interface]:
                 raise ASIClibError(f"{where}: `{key}` is one port")
             if not signals[key]:
                 raise ASIClibError(f"{where}: `{key}` is empty")
-        out.append(Interface(str(name), proto, role, signals, clock))
+        out.append(Interface(str(name), proto, role, signals, clock, params))
     return out
 
 
@@ -106,39 +231,56 @@ def _check_ports(itf: Interface, netlist: Netlist) -> None:
             raise ASIClibError(f"interface {itf.name}: clock {itf.clock!r} is not a port of {netlist.top}")
         if port.direction != "input" or port.width != 1:
             raise ASIClibError(f"interface {itf.name}: clock {itf.clock!r} is not a 1-bit input")
-    _, roles = PROTOCOLS[itf.protocol]
-    driven = roles[itf.role]
+    p = PROTOCOLS[itf.protocol]
+    driven = p.roles[itf.role]
     for key, names in itf.signals.items():
         want = "output" if key in driven else "input"
-        for p in names:
-            if p not in ports:
-                raise ASIClibError(f"interface {itf.name}: {p!r} is not a port of {netlist.top}")
-            if ports[p].direction != want:
+        for name in names:
+            if name not in ports:
+                raise ASIClibError(f"interface {itf.name}: {name!r} is not a port of {netlist.top}")
+            if ports[name].direction != want:
                 raise ASIClibError(
-                    f"interface {itf.name} ({itf.protocol}, role {itf.role}): {key} port {p!r} is an "
-                    f"{ports[p].direction}, but the {'design' if want == 'output' else 'environment'} "
+                    f"interface {itf.name} ({itf.protocol}, role {itf.role}): {key} port {name!r} is an "
+                    f"{ports[name].direction}, but the {'design' if want == 'output' else 'environment'} "
                     f"drives it here (check `role`)")
-        if key in ("valid", "ready", "req", "ack") and ports[names[0]].width != 1:
+        if key in p.ctrl and ports[names[0]].width != 1:
             raise ASIClibError(f"interface {itf.name}: {key} port {names[0]!r} is not one bit")
+
+
+def _channel_rules(itf: Interface, label: str, valid_key: str, ready_key: str,
+                   payload_keys: tuple[str, ...], ports, clock: str, live: str,
+                   kind) -> tuple[list[str], list[tuple[str, str]]]:
+    """A valid/ready stall rule: after `valid && !ready`, `valid` stays high and
+    the payload is unchanged. Owned by the valid (source) side."""
+    n = itf.name
+    pre = f"{n}_{label}" if label else n
+    v = itf.one(valid_key)
+    r = itf.one(ready_key)
+    names = [pn for key in payload_keys for pn in itf.signals[key]]
+    payload = "{" + ", ".join(names) + "}"
+    w = sum(ports[pn].width for pn in names)
+    decls = [f"reg {pre}_stall_q = 1'b0;", f"reg [{w - 1}:0] {pre}_data_q = {w}'d0;",
+             f"always @(posedge {clock}) begin",
+             f"  {pre}_stall_q <= {live} && {v} && !{r};",
+             f"  {pre}_data_q <= {payload};", "end"]
+    rules = [(kind(valid_key), f"!({live} && {pre}_stall_q) || ({v} && {payload} == {pre}_data_q)")]
+    return decls, rules
 
 
 def _rules(itf: Interface, ports, clock: str = "asiclib_clk", live: str = "asiclib_live",
            live_q: str = "asiclib_live_q") -> tuple[list[str], list[tuple[str, str]]]:
     """Monitor declarations, and (`assert`|`assume`, condition) rules."""
     n = itf.name
-    _, roles = PROTOCOLS[itf.protocol]
-    driven = roles[itf.role]
+    p = PROTOCOLS[itf.protocol]
+    driven = p.roles[itf.role]
     kind = lambda key: "assert" if key in driven else "assume"
-    decls, rules = [], []
-    if itf.protocol == "valid_ready":
-        v, r = itf.one("valid"), itf.one("ready")
-        data = "{" + ", ".join(itf.signals["data"]) + "}"
-        w = sum(ports[p].width for p in itf.signals["data"])
-        decls += [f"reg {n}_stall_q = 1'b0;", f"reg [{w - 1}:0] {n}_data_q = {w}'d0;",
-                  f"always @(posedge {clock}) begin",
-                  f"  {n}_stall_q <= {live} && {v} && !{r};",
-                  f"  {n}_data_q <= {data};", "end"]
-        rules.append((kind("valid"), f"!({live} && {n}_stall_q) || ({v} && {data} == {n}_data_q)"))
+    decls: list[str] = []
+    rules: list[tuple[str, str]] = []
+    if p.channels:
+        for label, v_key, r_key, payload in p.channels:
+            d, r = _channel_rules(itf, label, v_key, r_key, payload, ports, clock, live, kind)
+            decls += d
+            rules += r
     elif itf.protocol == "req_ack":
         q, a = itf.one("req"), itf.one("ack")
         decls += [f"reg {n}_req_q = 1'b0;", f"reg {n}_ack_q = 1'b0;",
@@ -148,6 +290,39 @@ def _rules(itf: Interface, ports, clock: str = "asiclib_clk", live: str = "asicl
                   (kind("req"), f"!({chk} && !{n}_req_q && {n}_ack_q) || !{q}"),
                   (kind("ack"), f"!({chk} && !{n}_req_q && !{n}_ack_q) || !{a}"),
                   (kind("ack"), f"!({chk} && {n}_req_q && {n}_ack_q) || {a}")]
+    elif itf.protocol == "apb":
+        psel, penable = itf.one("psel"), itf.one("penable")
+        pwrite, paddr = itf.one("pwrite"), itf.one("paddr")
+        pwdata, pready = itf.one("pwdata"), itf.one("pready")
+        wa, wd = ports[paddr].width, ports[pwdata].width
+        decls += [f"reg {n}_psel_q = 1'b0;", f"reg {n}_penable_q = 1'b0;",
+                  f"reg {n}_pready_q = 1'b0;", f"reg {n}_pwrite_q = 1'b0;",
+                  f"reg [{wa - 1}:0] {n}_paddr_q = {wa}'d0;",
+                  f"reg [{wd - 1}:0] {n}_pwdata_q = {wd}'d0;",
+                  f"always @(posedge {clock}) begin",
+                  f"  {n}_psel_q <= {psel};", f"  {n}_penable_q <= {penable};",
+                  f"  {n}_pready_q <= {pready};", f"  {n}_pwrite_q <= {pwrite};",
+                  f"  {n}_paddr_q <= {paddr};", f"  {n}_pwdata_q <= {pwdata};", "end"]
+        chk = f"{live} && {live_q}"
+        mid = f"{n}_psel_q && !({n}_penable_q && {n}_pready_q)"  # a transfer in progress at prev
+        rules += [
+            (kind("penable"), f"!({live} && {penable} && !{psel})"),
+            (kind("penable"), f"!({chk} && {n}_penable_q && !{n}_pready_q) || {penable}"),
+            (kind("psel"), f"!({chk} && {mid}) || {psel}"),
+            (kind("paddr"), f"!({chk} && {mid}) || ({paddr} == {n}_paddr_q)"),
+            (kind("pwrite"), f"!({chk} && {mid}) || ({pwrite} == {n}_pwrite_q)"),
+            (kind("pwdata"), f"!({chk} && {mid}) || ({pwdata} == {n}_pwdata_q)"),
+        ]
+    elif itf.protocol == "spi":
+        sclk, cs = itf.one("sclk"), itf.one("cs_n")
+        idle = "1'b1" if itf.params["cpol"] else "1'b0"
+        decls += [f"reg {n}_cs_q = 1'b1;",
+                  f"always @(posedge {clock}) begin", f"  {n}_cs_q <= {cs};", "end"]
+        chk = f"{live} && {live_q}"
+        rules += [
+            (kind("sclk"), f"!({live} && {cs} && ({sclk} != {idle}))"),
+            (kind("sclk"), f"!({chk} && {n}_cs_q && !{cs} && ({sclk} != {idle}))"),
+        ]
     return decls, rules
 
 
