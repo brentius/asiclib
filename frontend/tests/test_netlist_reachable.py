@@ -22,6 +22,7 @@ self-contained.
 from __future__ import annotations
 
 from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
 from types import SimpleNamespace
 
 import pytest
@@ -404,3 +405,26 @@ def test_counterexample_parser():
     assert found["u_dr"] == (254, 8)
     assert found["flag"] == (1, 1)
     assert "rst_n" not in found
+
+
+def test_timed_out_probe_keeps_completed_counterexamples(tmp_path, monkeypatch):
+    chunk = [netlist_eq.FlopMatch(f"q{k}", f"q{k}", "q", k, False, "q") for k in range(9)]
+    monkeypatch.setattr(netlist_eq, "_group_chunks", lambda matches: [(0, matches)])
+    monkeypatch.setattr(netlist_eq, "_probe_model", lambda *args: [])
+    monkeypatch.setattr(tools, "require", lambda name: Path(name))
+    monkeypatch.setattr(tools, "lean_root", lambda: tmp_path)
+
+    def simulate_lean(command, cwd, timeout, **kwargs):
+        if "-o" in command:
+            return CompletedProcess(command, 0, "")
+        raise TimeoutExpired(command, timeout, output=b"s.q = 255#9\n")
+
+    monkeypatch.setattr(tools, "run", simulate_lean)
+    failing, assignments, _ = netlist_eq._probe_steps(
+        None, chunk, "", "", [], [], [], (), "true", "Rtl", "Gate", "Eq", tmp_path, 0,
+    )
+    assert failing == ["Probe0_0.lean"]
+    assert assignments == {"q": (255, 9)}
+    source = tmp_path / "invariant" / failing[0]
+    assert "theorem probe0_8" in source.read_text(encoding="utf-8")
+    assert "timed out" in source.with_suffix(".log").read_text(encoding="utf-8")

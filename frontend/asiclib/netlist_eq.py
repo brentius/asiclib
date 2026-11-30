@@ -70,7 +70,7 @@ from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
-from subprocess import TimeoutExpired
+from subprocess import CompletedProcess, TimeoutExpired
 import tempfile
 import time
 from typing import Callable
@@ -1122,18 +1122,18 @@ def _probe_model(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
     return lines + [f"end {probe_ns}", ""]
 
 
-def _probe_lemma(chunk: list[FlopMatch], index: int, rns: str, gns: str,
+def _probe_lemma(chunk: list[FlopMatch], name: str, rns: str, gns: str,
                  unfold: str) -> list[str]:
-    """The step lemma `emit_map_equiv` writes for this group, under `inv`."""
+    """A batch of the step obligations `emit_map_equiv` checks under `inv`."""
     eqs = [f"(abs ({rns}.next s i)).{m.path} = ({gns}.next (abs s) i).{m.path}"
            for m in chunk]
     pre = "inv s = true → "
     closer = "first | with_reducible rfl | ((try cells_simp); bv_decide) | (congr 1 <;> cone_eq)"
     if len(chunk) == 1:
-        return [f"theorem probe{index} (s : {rns}.State) (i : {gns}.Input) :",
+        return [f"theorem {name} (s : {rns}.State) (i : {gns}.Input) :",
                 f"    {pre}{eqs[0]} := by", f"  model_reduce [{unfold}]", "  intro h",
                 f"  {closer}", ""]
-    return [f"theorem probe{index} (s : {rns}.State) (i : {gns}.Input) :",
+    return [f"theorem {name} (s : {rns}.State) (i : {gns}.Input) :",
             f"    {pre}" + " ∧\n    ".join(eqs) + " := by", f"  model_reduce [{unfold}]",
             "  intro h", "  refine ⟨" + ", ".join("?_" for _ in chunk) + "⟩",
             f"  all_goals {closer}", ""]
@@ -1187,19 +1187,30 @@ def _probe_steps(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
     files: list[Path] = []
     for index, chunk in chunks:
         src = work / f"Probe{round_index}_{index}.lean"
-        src.write_text("\n".join(header + _probe_lemma(chunk, index, rns, gns, unfold)
-                                 + [f"end {probe_ns}", ""]), encoding="utf-8")
+        # Lean emits diagnostics after each theorem. Smaller batches retain
+        # completed counterexamples even if a later obligation times out.
+        lines = list(header)
+        batch_size = 8
+        for start in range(0, len(chunk), batch_size):
+            batch = chunk[start:start + batch_size]
+            lines += _probe_lemma(batch, f"probe{index}_{start}", rns, gns, unfold)
+        src.write_text("\n".join(lines + [f"end {probe_ns}", ""]), encoding="utf-8")
         files.append(src)
     lean_path = os.pathsep.join(filter(None, [str(work), os.environ.get("LEAN_PATH")]))
 
     def one(src: Path):
+        command = [lake, "env", "lean", src]
         try:
-            result = tools.run([lake, "env", "lean", src], lean_root,
+            result = tools.run(command, lean_root,
                                timeout=min(timeout, PROBE_TIMEOUT),
                                env_overrides={"LEAN_PATH": lean_path})
-        except (OSError, TimeoutExpired) as exc:
-            src.with_suffix(".log").write_text(str(exc), encoding="utf-8")
-            return src, exc
+        except TimeoutExpired as exc:
+            output = exc.stdout or ""
+            if isinstance(output, bytes):
+                output = output.decode("utf-8", errors="replace")
+            result = CompletedProcess(command, 1, f"{output}\n{exc}")
+        except OSError as exc:
+            result = CompletedProcess(command, 1, str(exc))
         src.with_suffix(".log").write_text(result.stdout, encoding="utf-8")
         return src, result
 
@@ -1210,17 +1221,14 @@ def _probe_steps(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
     if skipped:
         report.append(f"probe limit: {skipped} groups left to the final bundle")
     for src, res in results:
-        if isinstance(res, Exception):
-            failing.append(src.name)
-            report.append(f"{src.name}: probe failed: {res}")
-            continue
         if res.returncode == 0 and "error" not in res.stdout:
             continue
         failing.append(src.name)
         found = counterexamples(res.stdout)
         for path, value in found.items():
             cex.setdefault(path, value)
-        first = next((ln.strip() for ln in res.stdout.splitlines() if "error" in ln), "")
+        first = next((ln.strip() for ln in res.stdout.splitlines()
+                      if ": error" in ln or "timed out" in ln), res.stdout.strip())
         report.append(f"{src.name}: FAILED ({len(found)} RTL register value(s) in "
                       f"counterexamples) {first[:160]}")
     return failing, cex, report

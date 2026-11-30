@@ -191,12 +191,15 @@ where
     return e
   | _ => return e
 
-/-- Reduce every subterm of `e` with `headModel`, sharing results. -/
+/-- Reduce projections before visiting their children, so a projected step only
+traverses the selected field's cone. Retry after visiting children in case a
+reduction exposes a new redex. -/
 def reduceModel (unfold : NameSet) (e : Expr) : MetaM Expr := do
   let cache ← IO.mkRef ({} : Std.HashMap Expr Expr)
-  transform e (post := fun x => do
+  let reduce x := do
     let y ← headModel unfold cache x
-    return if y == x then .done x else .visit y)
+    return if y == x then TransformStep.continue else .visit y
+  transform e (pre := reduce) (post := reduce)
 
 /-- `model_reduce [f, g, ...]`: rewrite the goal to its cone through `f, g, ...`. -/
 elab "model_reduce" " [" ids:ident,* "]" : tactic => do

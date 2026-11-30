@@ -417,7 +417,8 @@ The state map stays fixed; what changes is the hypothesis.
   Houdini loop, so a wrong value set is dropped, never trusted.
 - **Counterexample-guided search.** The search compiles the two models and
   their state map once. It runs a small Lean file per group that imports the
-  shared model and checks a step obligation under `inv s = true`.
+  shared model and checks batches of step obligations under `inv s = true`.
+  Counterexamples from completed batches are retained if a later batch times out.
   `bv_decide` assignments such as `s.part1.u_host_st = 7#3` can help locate
   a register whose trace suggests a value-set candidate. Such assignments may
   be spurious when the solver abstracts unsupported expressions. Lean checks
