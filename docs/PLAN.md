@@ -26,7 +26,8 @@ RTL ──Yosys (fixed recipe, hashed)──▶ netlist JSON ──emitter──
 - **The trusted base:**
   - `ASIClib.Cells`, the cell semantics, differentially tested against iverilog;
   - the emitter, also covered by differential testing of whole designs;
-  - the Lean kernel, plus the Lean compiler wherever `native_decide` is used.
+  - the Lean kernel and the Lean compiler for compiled checks, including
+    `bv_decide` certificate validation and `native_decide` scenario checks.
 
 ## Property tiers
 
@@ -417,16 +418,17 @@ The state map stays fixed; what changes is the hypothesis.
   Houdini loop, so a wrong value set is dropped, never trusted.
 - **Counterexample-guided search.** The search compiles the two models and
   their state map once. It runs a small Lean file per group that imports the
-  shared model and checks batches of step obligations under `inv s = true`.
-  Counterexamples from completed batches are retained if a later batch times out.
+  shared model and checks batches of step and output obligations under
+  `inv s = true`. It retains every distinct value assigned to each RTL
+  register, including assignments from completed batches in timed-out runs.
   `bv_decide` assignments such as `s.part1.u_host_st = 7#3` can help locate
   a register whose trace suggests a value-set candidate. Such assignments may
   be spurious when the solver abstracts unsupported expressions. Lean checks
   every candidate again through Houdini and checks the complete equivalence
   theorem in the final bundle. The search stops when it has no new candidate
   or reaches `ASICLIB_INVARIANT_ROUNDS` (default 3). All groups are probed by
-  default. `ASICLIB_MAX_PROBE_GROUPS` can limit search time, with the final
-  bundle still checking every group.
+  default. `ASICLIB_MAX_PROBE_GROUPS` can limit the number of step groups in
+  the search. The final bundle checks every obligation.
 - **Decoder state maps.** When a name-matched flop fails the value trace, it
   is matched to `R == k` for the register `R` its name points at
   (`u_host.st[3]` → `u_host.st == 3`), with `k` taken from the values the
@@ -454,8 +456,9 @@ The state map stays fixed; what changes is the hypothesis.
   suppressing the proactive value sets: the probe of the step lemmas reads
   `s.st = 7#3`, adds the value set, and the run proves. A 16-bit walking-one
   register, whose 17-value set is not proposed up front, proves the same way
-  (the `u_ph`/`u_core_ir` shape). A pure unit test covers the `bv_decide`
-  assignment parser.
+  (the `u_ph`/`u_core_ir` shape). A second walking-one example discovers the
+  invariant from an output equality alone. Unit tests cover repeated
+  assignments within a log and across probe runs.
 
 ## Speed budget (to measure in M1)
 

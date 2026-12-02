@@ -41,14 +41,14 @@ reachable states:
   name match and the flop is matched to the decoder; `abs` reads a `def` for
   `R == k`.
 
-The step lemma can also fail on an unreachable register *value*: synthesis
-simplifies the next logic using values the RTL never reaches (`st = 7` in a
+The step or output lemma can also fail on an unreachable register *value*:
+synthesis simplifies logic using values the RTL never reaches (`st = 7` in a
 five-state FSM, a walking-zero shift register). `invariant_candidates` therefore
 proposes `R ∈ V` value sets from a rich reachable-value trace (and the
 decoder/one-hot/constant-bit shapes synthesis exploits), alongside the
 register-correspondence equalities. All of them go through the same greedy
 Houdini loop, so Lean rejects a wrong one. The search can also prove the map's
-per-group step lemmas in small Lean files and turn the `bv_decide`
+step and output lemmas in small Lean files and turn the `bv_decide`
 counterexamples (`s.part1.u_host_st = 7#3`) back into value-set candidates for
 exactly the registers the trace missed.
 
@@ -671,9 +671,8 @@ MAX_GUIDED_PER_ROUND = _knob("MAX_GUIDED_PER_ROUND", 32)
 PROBE_WORKERS = _knob("PROBE_WORKERS", 3)
 PROBE_TIMEOUT = _knob("PROBE_TIMEOUT", 1800)
 MAX_PROBE_GROUPS = _knob("MAX_PROBE_GROUPS", 0)  # zero checks every group
-# Probe the step lemmas even with no candidate at all. Off by default: with
-# nothing to search for it would duplicate the main proof; the guidance tests
-# turn it on to exercise counterexamples -> candidates from scratch.
+# Probe the equivalence obligations even with no candidate at all. The guidance
+# tests turn this on to exercise counterexample-guided discovery from scratch.
 PROBE_EMPTY = bool(_knob("PROBE_EMPTY", 0))
 
 
@@ -1004,16 +1003,15 @@ _ASSIGN_BOOL = re.compile(
     r"^\s*s\.([A-Za-z_][A-Za-z0-9_.\[\]']*)\s*=\s*(true|false)\s*$", re.M)
 
 
-def counterexamples(text: str) -> dict[str, tuple[int, int]]:
-    """The RTL-state assignments in a `bv_decide` counterexample:
-    `s.part1.st = 7#3` -> `{"part1.st": (7, 3)}`. Inputs are ignored."""
-    out: dict[str, tuple[int, int]] = {}
+def counterexamples(text: str) -> dict[str, set[int]]:
+    """Collect every assigned value per RTL register across the Lean diagnostics."""
+    out: dict[str, set[int]] = defaultdict(set)
     for m in _ASSIGN.finditer(text):
         width = int(m.group(3))
-        out[m.group(1)] = (int(m.group(2)) % (1 << width), width)
+        out[m.group(1)].add(int(m.group(2)) % (1 << width))
     for m in _ASSIGN_BOOL.finditer(text):
-        out.setdefault(m.group(1), (1 if m.group(2) == "true" else 0, 1))
-    return out
+        out[m.group(1)].add(1 if m.group(2) == "true" else 0)
+    return dict(out)
 
 
 def _houdini(rns: str, model_text: str, rdefs: list[str],
@@ -1114,8 +1112,8 @@ def _probe_model(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
                     imports.append(line)
             else:
                 body.append(line)
-    lines = ["/- asiclib: shared model for reachable-state step probes. Do not edit. -/"]
-    lines += imports + ["import ASIClib.Equiv", ""]
+    lines = ["/- asiclib: shared model for reachable-state proof probes. Do not edit. -/"]
+    lines += imports + ["import ASIClib.Invariant", ""]
     lines += _PROBE_OPTIONS
     lines += body
     lines += [f"namespace {probe_ns}", "", "open ASIClib", ""]
@@ -1125,29 +1123,28 @@ def _probe_model(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
     return lines + [f"end {probe_ns}", ""]
 
 
-def _probe_lemma(chunk: list[FlopMatch], name: str, rns: str, gns: str,
-                 unfold: str) -> list[str]:
-    """A batch of the step obligations `emit_map_equiv` checks under `inv`."""
-    eqs = [f"(abs ({rns}.next s i)).{m.path} = ({gns}.next (abs s) i).{m.path}"
-           for m in chunk]
+def _probe_lemma(eqs: list[str], name: str, rns: str, gns: str,
+                unfold: str) -> list[str]:
+    """A batch of the equivalence obligations `emit_map_equiv` checks under `inv`."""
     pre = "inv s = true → "
-    closer = "first | with_reducible rfl | ((try cells_simp); bv_decide) | (congr 1 <;> cone_eq)"
-    if len(chunk) == 1:
+    # Unroll priority muxes and keep the SAT diagnostic from failed equalities.
+    closer = "first | with_reducible rfl | inv_decide"
+    if len(eqs) == 1:
         return [f"theorem {name} (s : {rns}.State) (i : {gns}.Input) :",
                 f"    {pre}{eqs[0]} := by", f"  model_reduce [{unfold}]", "  intro h",
                 f"  {closer}", ""]
     return [f"theorem {name} (s : {rns}.State) (i : {gns}.Input) :",
             f"    {pre}" + " ∧\n    ".join(eqs) + " := by", f"  model_reduce [{unfold}]",
-            "  intro h", "  refine ⟨" + ", ".join("?_" for _ in chunk) + "⟩",
+            "  intro h", "  refine ⟨" + ", ".join("?_" for _ in eqs) + "⟩",
             f"  all_goals {closer}", ""]
 
 
-def _probe_steps(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
-                 rdefs: list[str], gdefs: list[str], prelude: list[str],
-                 unfold_extra: tuple[str, ...], inv_body: str, rns: str, gns: str,
-                 ns: str, workdir, round_index: int,
-                 timeout: float = 7200) -> tuple[list[str], dict, list[str]]:
-    """Prove the map's step lemmas, one small Lean file per group, under `inv`.
+def _probe_obligations(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
+                       rdefs: list[str], gdefs: list[str], prelude: list[str],
+                       unfold_extra: tuple[str, ...], inv_body: str, rns: str, gns: str,
+                       ns: str, workdir, round_index: int,
+                       timeout: float = 7200) -> tuple[list[str], dict[str, set[int]], list[str]]:
+    """Check the step and output obligations under `inv` in small Lean files.
 
     Returns `(failing group files, counterexample assignments, report lines)`.
     Assignments from `bv_decide`, including potentially spurious ones, only
@@ -1164,7 +1161,17 @@ def _probe_steps(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
     skipped = max(0, len(chunks) - MAX_PROBE_GROUPS) if MAX_PROBE_GROUPS > 0 else 0
     if skipped:
         chunks = chunks[:MAX_PROBE_GROUPS]
-    if not chunks:
+    groups: list[tuple[str, list[str]]] = []
+    outputs = [s.name for s, _ in rtl.outputs]
+    if outputs:
+        paths = [emit_lean.field_path(outputs, name, str) for name in outputs]
+        eqs = [f"({rns}.out s i).{path} = ({gns}.out (abs s) i).{path}" for path in paths]
+        groups.append(("outputs", eqs))
+    for index, chunk in chunks:
+        eqs = [f"(abs ({rns}.next s i)).{m.path} = ({gns}.next (abs s) i).{m.path}"
+               for m in chunk]
+        groups.append((str(index), eqs))
+    if not groups:
         return [], {}, []
 
     lake, lean_root = tools.require("lake"), tools.lean_root()
@@ -1188,15 +1195,15 @@ def _probe_steps(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
         f"def inv (s : {rns}.State) : Bool :=", f"  {inv_body}", "",
     ]
     files: list[Path] = []
-    for index, chunk in chunks:
-        src = work / f"Probe{round_index}_{index}.lean"
+    for group, eqs in groups:
+        src = work / f"Probe{round_index}_{group}.lean"
         # Lean emits diagnostics after each theorem. Smaller batches retain
         # completed counterexamples even if a later obligation times out.
         lines = list(header)
         batch_size = 8
-        for start in range(0, len(chunk), batch_size):
-            batch = chunk[start:start + batch_size]
-            lines += _probe_lemma(batch, f"probe{index}_{start}", rns, gns, unfold)
+        for start in range(0, len(eqs), batch_size):
+            batch = eqs[start:start + batch_size]
+            lines += _probe_lemma(batch, f"probe{group}_{start}", rns, gns, unfold)
         src.write_text("\n".join(lines + [f"end {probe_ns}", ""]), encoding="utf-8")
         files.append(src)
     lean_path = os.pathsep.join(filter(None, [str(work), os.environ.get("LEAN_PATH")]))
@@ -1220,7 +1227,8 @@ def _probe_steps(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=max(1, PROBE_WORKERS)) as pool:
         results = list(pool.map(one, files))
-    failing, cex, report = [], {}, []
+    failing, report = [], []
+    cex: dict[str, set[int]] = defaultdict(set)
     if skipped:
         report.append(f"probe limit: {skipped} groups left to the final bundle")
     for src, res in results:
@@ -1228,23 +1236,23 @@ def _probe_steps(rtl: Model, matches: list[FlopMatch], rtext: str, gtext: str,
             continue
         failing.append(src.name)
         found = counterexamples(res.stdout)
-        for path, value in found.items():
-            cex.setdefault(path, value)
+        for path, assigned in found.items():
+            cex[path].update(assigned)
         first = next((ln.strip() for ln in res.stdout.splitlines()
                       if ": error" in ln or "timed out" in ln), res.stdout.strip())
-        report.append(f"{src.name}: FAILED ({len(found)} RTL register value(s) in "
+        report.append(f"{src.name}: FAILED ({sum(map(len, found.values()))} RTL register value(s) in "
                       f"counterexamples) {first[:160]}")
-    return failing, cex, report
+    return failing, dict(cex), report
 
 
 def _state_paths(rtl: Model) -> dict[str, str]:
     return {_register_path(rtl, v.name): v.name for v in rtl.states}
 
 
-def _guidance_candidates(rtl: Model, cex: dict[str, tuple[int, int]],
+def _guidance_candidates(rtl: Model, cex: dict[str, set[int]],
                          values: dict[str, set[int]] | None,
                          known: set[str]) -> list[Candidate]:
-    """Value-set candidates for exactly the registers a failed step lemma's
+    """Value-set candidates for the registers a failed equivalence obligation's
     counterexample assigns a value the trace never saw, and registers sharing
     their leaf name (the other lanes of a replicated unit)."""
     if not VALUE_SETS_ENABLED or not cex or not values:
@@ -1256,15 +1264,15 @@ def _guidance_candidates(rtl: Model, cex: dict[str, tuple[int, int]],
     out: list[Candidate] = []
     seen = set(known)
 
-    def add(v, cex_value: int | None) -> None:
+    def add(v, assigned: set[int] | None) -> None:
         if len(out) >= MAX_GUIDED_PER_ROUND:
             return
         width = v.width
         reach = values.get(v.name) or set()
         if not reach or len(reach) >= 1 << width:
             return
-        if cex_value is not None and cex_value in reach:
-            return  # a reachable counterexample: a value set cannot rule it out
+        if assigned is not None and assigned <= reach:
+            return  # a value set cannot exclude any of the observed assignments
         new: list[Candidate] = []
         if width <= VALUE_SET_GUIDED_WIDTH and len(reach) <= VALUE_SET_MAX_CARD:
             new.append(_valueset_candidate(rtl, v.name, reach, width, "value"))
@@ -1277,11 +1285,11 @@ def _guidance_candidates(rtl: Model, cex: dict[str, tuple[int, int]],
                 seen.add(c.desc)
                 out.append(c)
 
-    for path, (value, _width) in cex.items():
+    for path, assigned in cex.items():
         reg = paths.get(path)
         if reg is None:
             continue
-        add(next(v for v in rtl.states if v.name == reg), value)
+        add(next(v for v in rtl.states if v.name == reg), assigned)
         for v in by_suffix.get(reg.rsplit("__", 1)[-1], []):
             if v.name != reg:
                 add(v, None)
@@ -1292,7 +1300,7 @@ def _needs_guidance(rtl: Model, matches: list[FlopMatch],
                     values: dict[str, set[int]] | None) -> bool:
     """Whether there is a register whose reachable set is proper but too wide
     for a proactive candidate (9..`VALUE_SET_GUIDED_WIDTH` bits). Then the
-    step-lemma probes are worth running even with no candidate yet."""
+    equivalence probes are worth running even with no candidate yet."""
     if not VALUE_SETS_ENABLED or not values:
         return False
     covered = {reg for reg, _ in _covered_bits(rtl, matches)}
@@ -1304,18 +1312,17 @@ def _search_invariant(rtl: Model, matches: list[FlopMatch], tra: Traces,
                       values: dict[str, set[int]] | None, rtext: str, gtext: str,
                       rdefs: list[str], gdefs: list[str], prelude: list[str],
                       unfold_extra: tuple[str, ...], rns: str, gns: str, ns: str,
-                      workdir, steps: bool, timeout: float = 7200
+                      workdir, probe: bool, timeout: float = 7200
                       ) -> tuple[list[Candidate], list[str]]:
-    """Propose, Houdini-filter, then *probe the actual step lemmas* and feed
+    """Propose, Houdini-filter, then probe the equivalence obligations and feed
     their counterexamples back as value-set candidates. Bounded by
     `MAX_SEARCH_ROUNDS`; every candidate is still Lean-proved."""
     cands = invariant_candidates(rtl, matches, tra, values)
     base: list[Candidate] = []
     tested: set[str] = set()
     report: list[str] = []
-    if steps and (not VALUE_SETS_ENABLED or not (cands or PROBE_EMPTY
-                                                or _needs_guidance(rtl, matches, values))):
-        steps = False
+    probe = probe and VALUE_SETS_ENABLED and (
+        bool(cands) or PROBE_EMPTY or _needs_guidance(rtl, matches, values))
     for rnd in range(MAX_SEARCH_ROUNDS + 1):
         fresh = [c for c in cands if c.desc not in tested]
         if fresh:
@@ -1325,13 +1332,13 @@ def _search_invariant(rtl: Model, matches: list[FlopMatch], tra: Traces,
             base += [c for c in alive if c.desc not in {b.desc for b in base}]
             report.append(f"round {rnd}: {len(fresh)} candidate(s) on the RTL model, "
                           f"{len(alive)} kept; invariant now {len(base)} constraint(s)")
-        if not steps or rnd >= MAX_SEARCH_ROUNDS:
+        if not probe or rnd >= MAX_SEARCH_ROUNDS:
             break
-        failing, cex, logs = _probe_steps(rtl, matches, rtext, gtext, rdefs, gdefs,
-                                          prelude, unfold_extra, _conjunction(base) or "true", rns, gns,
-                                          ns, workdir, rnd, timeout)
-        report.append(f"round {rnd}: {len(failing)} step probe(s) failed; "
-                      f"{len(cex)} RTL register value(s) in counterexamples")
+        failing, cex, logs = _probe_obligations(
+            rtl, matches, rtext, gtext, rdefs, gdefs, prelude, unfold_extra,
+            _conjunction(base) or "true", rns, gns, ns, workdir, rnd, timeout)
+        report.append(f"round {rnd}: {len(failing)} equivalence probe(s) failed; "
+                      f"{sum(map(len, cex.values()))} RTL register value(s) in counterexamples")
         report += logs
         if not failing:
             break
@@ -1394,9 +1401,9 @@ def generate(rtl: Model, rtl_net: Netlist, gate: Model, gate_net: Netlist, rns: 
              workdir=None, cache: dict | None = None, search_steps: bool = False) -> Generated:
     """The RTL model, the netlist model and the equivalence (`rtl_eq_netlist`).
 
-    `search_steps` makes the invariant search also prove the map's per-group
-    step lemmas (small Lean files) and feed their counterexamples back into the
-    value-set candidates. `prove` sets it; plain generation leaves it off."""
+    With `search_steps`, the invariant search checks step and output
+    obligations and uses the counterexamples to propose value-set candidates.
+    `prove` enables it."""
     gns, ens = f"{rns}.Netlist", f"{rns}.NetlistEq"
     if matches is None:
         matches = match_flops(rtl, rtl_net, gate, gate_net, design, workdir, cache)

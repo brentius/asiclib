@@ -237,10 +237,16 @@ def cmd_prove(args) -> int:
 
 def cmd_check(args) -> int:
     from asiclib import check
-    work = Path(args.workdir or Path(args.design).resolve().parent / ".asiclib")
-    report = check.run(args.design, work, args.only, echo=print if not args.json else None)
+    try:
+        work = Path(args.workdir or Path(args.design).resolve().parent / ".asiclib")
+        report = check.run(args.design, work, args.only, echo=print if not args.json else None)
+    except OSError as exc:
+        raise ASIClibError(f"could not prepare check: {exc}") from exc
     out = Path(args.report) if args.report else work / "report"
-    j, m = check.write(report, out)
+    try:
+        j, m = check.write(report, out)
+    except OSError as exc:
+        raise ASIClibError(f"could not write check reports: {exc}") from exc
     if args.json:
         print(json.dumps(report.to_json(), indent=2))
     else:
@@ -346,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("check", help="run every step that applies to a design and write a report")
     p.add_argument("design", help="design.toml")
-    p.add_argument("--only", action="append", choices=["difftest", "reset", "prove", "interfaces", "cuts", "netlist", "equiv"],
+    p.add_argument("--only", action="append", choices=config.STEPS,
                    help="run only this step (repeatable; inventory and model always run)")
     p.add_argument("--report", help="directory for report.md and report.json (default <workdir>/report)")
     p.add_argument("--json", action="store_true", help="print the report as JSON")

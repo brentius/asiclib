@@ -63,4 +63,7 @@ RTL lookup expressions makes both next-state values of `fl[12]` equal to one
 on the replay. With that change to the state map, Lean proves the `fl[12]`
 step under the original four invariant clauses. The matcher now gives a
 trace-confirmed named wire priority over a register found only by its trace.
-Full v2 equivalence is still open.
+Lean also checked all 33 output equalities, including the SRAM interfaces,
+using that state map and the four clauses. A separate batch of eight
+next-state equalities timed out after three minutes. The full next-state
+proof remains open.

@@ -1,156 +1,93 @@
 # ASIClib
 
-Certified verification for **any** RTL design, with no formal spec required.
+ASIClib converts a Yosys-elaborated netlist into an exact, step-by-step Lean model of your hardware (state, inputs, outputs, and single or multi-clock edges) and proves properties about it inside Lean. Untrusted engines (SAT solvers, IC3 model checkers, compiled checkers) do the heavy lifting of searching, while the Lean kernel independently verifies every result. This keeps the trusted computing base small: just the cell semantics, the frontend, and the Lean kernel.
 
-ASIClib turns a Yosys-elaborated netlist into an exact Lean model of the design
-(state, inputs, outputs, one step at a time — one clock edge, or any subset of
-several clock edges). It then proves things about that model
-in Lean, where the Lean kernel checks every result. Untrusted engines (SAT
-solvers, model checkers, compiled checkers) do the searching. Lean only checks
-what they produce, so the trusted base stays small: the cell semantics, the
-frontend and the Lean kernel.
+Most hardware workflows don't have a formal specification - instead, they have RTL, a few assertions, testbenches, standard interfaces, and maybe a golden model. ASIClib meets you where you are, proving properties that require no statement of intent and harvesting intent from artifacts already in your repo:
 
-Most design flows have no formal spec. They have RTL, a few assertions,
-testbenches, standard interfaces and maybe a golden model. So ASIClib does not
-ask for a spec. It proves properties that need no statement of intent, and it
-takes intent from wherever that intent already lives:
+| Tier | Property Source | Examples | 
+| ----- | ----- | ----- | 
+| **0** | None | RTL ≡ gate-level netlist; revision A ≡ revision B; reset reaches a defined state; memory indices stay in range | 
+| **1** | Already in the workflow | Embedded `assert`/`assume`; standard port interfaces (e.g., valid/ready); directed tests proved over all data | 
+| **2** | Optional | Reference models; hand-written specifications with refinement proofs | 
 
-| Tier | Property source | Example |
-|---|---|---|
-| 0 | none | RTL ≡ gate-level netlist; revision A ≡ revision B; reset reaches a defined state; memory indices stay in range |
-| 1 | already in the workflow | embedded `assert`/`assume`; standard interfaces on the ports; **a directed test, proved over all its data** |
-| 2 | optional | a reference model; a hand-written spec with refinement |
+## Prerequisites & Installation
 
-## Status
+**Requirements:**
 
-**M0 (skeleton), M1 (emitter), M2 (cell semantics + differential tests) M3 (cuts, with a proof that the composed model equals the flat one) M4 (invariant certificates for embedded assertions, contracts between cuts) and M5 (RTL ≡ gate-level netlist on Liberty cells) are done. M6 has clock gates, latches on gated clocks, general level-sensitive latches, declared clock ratios, design views and multiple clock domains. In M7, the ns_mu accelerator core (10k registers) has its synthesis view proved equal to its simulation view, and a real-data difftest found a silent Yosys front-end bug in its RTL ([clients/ns_mu](clients/ns_mu/README.md)); Metronome v4.0, with its 2,112-latch configuration bank, is modelled and difftested ([clients/metronome](clients/metronome/README.md)).** For the full plan, see [docs/PLAN.md](docs/PLAN.md).
+* **Python ≥ 3.11**
 
-- **Lean library** (`lean/ASIClib/`). Built and kernel-checked. The generic
-  theorems use only `propext` and `Quot.sound`.
-  - `Machine`: any synchronous design, with one model step per instant (several
-    clocks via their `tick_<clk>` inputs), plus trace lemmas.
-  - `Protocol`: a sound bounded protocol checker.
-  - `Scenario`: a directed test becomes a theorem over every value of its data,
-    about the model the check ran on.
-  - `Loop`: the same for closed loops with a reactive peer, such as I2C ACKs or
-    handshakes.
-  - `Refine`: optional refinement. `BoundedRefines`, plus a step `Simulation`
-    that produces one, lets a fast reference model stand in for a slow one.
-  - `Cells`: the meaning of every Yosys word-level cell, on fast compiled
-    primitives that are each proved equal to core `BitVec`.
-  - `Equiv`: tactics for equivalence proofs between generated models
-    (`model_reduce`, `cells_simp`, `cone_eq`, with `bv_decide`).
-  - `Invariant`: invariant certificates (`Machine.always_of_inv`, `_under`
-    assumptions) and contracts between cuts (`Machine.contract`).
-  - `Expect`/`Stim`: output predicates and stimulus builders (UART frames,
-    Manchester, clocked buses, open-drain lines, golden waveforms).
-- **Frontend** (`frontend/asiclib/`):
-  - `asiclib doctor`, `asiclib elaborate`, `asiclib inventory`.
-  - The inventory runs the fixed normalising Yosys recipe. It reports what the
-    design is built from (cells, registers, memories, clock domains, blackboxes,
-    formal cells) against the subset the M1/M2 emitter will support.
-  - `asiclib gen` emits the Lean model; `asiclib difftest` compares it with
-    iverilog on random stimulus.
-  - With `[cuts]`, `gen` also emits the composed model and a proof that it equals
-    the flat model; `asiclib cuts` checks that proof (see
-    [docs/PLAN.md](docs/PLAN.md#cuts-m3)).
-  - `asiclib prove` proves the design's embedded `assert`s. pono (IC3) finds
-    an inductive invariant, and Lean re-proves it. `--cuts` proves each cut
-    once and emits the contracts
-    ([docs/PLAN.md](docs/PLAN.md#invariant-certificates-m4)).
-  - `asiclib netlist` proves the RTL equal to its gate-level netlist. The cells
-    take their meaning from the Liberty `function`/`ff` groups, and flops are
-    matched to RTL register bits by name, or by simulated values
-    ([docs/PLAN.md](docs/PLAN.md#rtl--gate-level-netlist-m5)).
+* **Yosys** (via [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build); `prove` also uses its `pono` solver, and `difftest` uses `iverilog`)
 
-Most of the Lean layer is lifted from the Metronome chip's verification and made
-generic. [docs/HARVEST.md](docs/HARVEST.md) records what came from where, and
-how Metronome becomes a client.
+* **Lean** (via `elan`)
 
-## Install
+Install the Python frontend and CLI (`asiclib` / `python -m asiclib`):
 
-```text
+```
 pip install .            # or: pip install -e . from a checkout
+
 ```
 
-The install provides the `asiclib` console script (and `python -m asiclib`). The
-commands that use Yosys, iverilog or Lean still need those tools on `PATH` (or
-in the OSS CAD Suite); `asiclib doctor` lists what it finds.
+*(Alternatively, run directly from a checkout without installing using `PYTHONPATH=frontend python -m asiclib …`.)*
 
-To start from an existing RTL project, scaffold a commented `design.toml`:
+Check your environment to see which tools are available on `PATH` (or in OSS CAD Suite):
 
-```text
-asiclib init rtl_project                       # infer top, clock and reset
+```
+asiclib doctor
+
+```
+
+## Quick Start
+
+Start with the UART verification tutorial to run a check and inspect the proof and report. See the specification for the full `design.toml` format and what each `PASS` claims, and the changelog for release history.
+
+### 1. Scaffold a project from existing RTL
+
+`init` reads only module headers and ports (no Yosys required) and will not overwrite an existing `design.toml` unless `--force` is passed:
+
+```
+asiclib init rtl_project                                # infer top, clock, and reset
 asiclib init rtl_project --top my_top --sources "rtl/*.v"
+
 ```
 
-`init` reads only module headers and ports (no Yosys) and refuses to overwrite
-an existing `design.toml` unless given `--force`.
+### 2. Run verification workflows
 
-## Quick start
+```
+# Run every applicable check and generate report.md + report.json
+asiclib check rtl_project/design.toml
+asiclib check examples/skid_buffer/design.toml          # prove valid/ready interfaces
 
-Start with the [UART verification tutorial](docs/TUTORIAL.md) to run a check
-and read the proof and report. The [specification](docs/SPEC.md) covers the
-full `design.toml` format and what each PASS claims. See the
-[changelog](CHANGELOG.md) for release history.
-
-Needs Python ≥ 3.11, Yosys (the OSS CAD Suite; `prove` also uses its `pono`) and Lean via elan.
-
-```text
-asiclib init rtl_project                         # scaffold a design.toml from the RTL
-asiclib check rtl_project/design.toml            # every step that applies; report.md + report.json
-asiclib check examples/skid_buffer/design.toml   # valid/ready interfaces, proved
-asiclib doctor                                   # or: python -m asiclib doctor
+# Inspect design cells, registers, memories, clocks, and blackboxes
 asiclib inventory examples/uart_tx/design.toml
-asiclib inventory --top my_top -I rtl rtl/*.v    # without a design.toml
+asiclib inventory --top my_top -I rtl rtl/*.v           # without a design.toml
+
+# Emit a Lean model and check compositional cuts
 asiclib gen examples/acc_pair/design.toml -o lean/ASIClibTest/Gen/AccPair.lean
-asiclib cuts examples/acc_pair/design.toml       # composed_eq_flat, checked by Lean
-asiclib prove examples/rr_arbiter/design.toml    # assertions: IC3 invariant, re-proved by Lean
-asiclib netlist examples/uart_tx/design.toml     # RTL ≡ its gate-level netlist
-lake build                                       # the Lean library and smoke tests
-python -m pytest                                 # frontend tests
+asiclib cuts examples/acc_pair/design.toml              # composed_eq_flat, checked by Lean
+
+# Prove embedded assertions (pono IC3 finds invariant, Lean re-proves it)
+asiclib prove examples/rr_arbiter/design.toml
+
+# Prove RTL equivalent to its gate-level netlist
+asiclib netlist examples/uart_tx/design.toml
+
 ```
 
-Run `lake build` from the repository root, where `lakefile.toml` and
-`lean-toolchain` live.
+### 3. Build & test ASIClib itself
 
-Run from a checkout without installing: `PYTHONPATH=frontend python -m asiclib …`,
-or install with `pip install .` / `pip install -e .`.
+Run from the repository root (where `lakefile.toml` and `lean-toolchain` live):
 
-### Use ASIClib from another Lean project
+```
+lake build                 # build the Lean library and smoke tests
+python -m pytest           # run frontend tests
 
-The Lean package is named `asiclib` in [lakefile.toml](lakefile.toml); it
-provides the `ASIClib` (proved) and `ASIClibTest` (smoke test) libraries. Add it
-as a Lake requirement:
-
-```toml
-[[require]]
-name = "asiclib"
-git = "https://github.com/brentius/asiclib.git"
-rev = "main"      # pin a tag or commit for reproducibility
 ```
 
-Then run `lake update` and `import ASIClib.Machine` (or `ASIClib.Invariant`,
-`ASIClib.Equiv`, …).
+## Example: Turning a Directed Test into a Theorem
 
-The Python frontend runs `lake env lean` inside a Lean project. Installed
-outside this checkout there are no Lean sources next to the package, so set
-`ASICLIB_LEAN_ROOT` to this repository, or to your own project (the directory
-containing `lakefile.toml`) that requires ASIClib:
+From `lean/ASIClibTest/UartToy.lean`, a directed test (`Scenario`) becomes a kernel-checked theorem over every possible 8-bit input value:
 
-```text
-export ASICLIB_LEAN_ROOT=/path/to/asiclib
 ```
-
-Without it, commands that check Lean output fail with an explanation of how to
-set it.
-
-### What a test-turned-theorem looks like
-
-From [lean/ASIClibTest/UartToy.lean](lean/ASIClibTest/UartToy.lean). The model is
-hand-written there until M1 generates one from RTL:
-
-```lean
 def sc : Scenario (Fin 256) In Bool where
   params := List.finRange 256
   pre := Stim.hold 2 idle
@@ -162,20 +99,97 @@ def sc : Scenario (Fin 256) In Bool where
 
 theorem tx_frames : ∀ b ∈ sc.params, sc.okL b (sc.trace tx.toMachine init b) = true :=
   sc.holds tx.toMachine init (by native_decide)
+
 ```
 
-## Layout
+## Architecture
 
-```text
-lean/ASIClib/        the library (generic theorems; no native_decide)
-lean/ASIClibTest/    smoke tests and examples (instances use native_decide)
-frontend/asiclib/    Python: config, Yosys driver, netlist IR, inventory, CLI
-frontend/tests/      pytest
-examples/            designs with a design.toml
-clients/metronome/   the Metronome adapter (built against a Metronome checkout)
-docs/                plan, harvest log
+### Lean Library (`lean/ASIClib/`)
+
+Built and kernel-checked; generic theorems depend only on `propext` and `Quot.sound`.
+
+* **`Machine`** — Synchronous design model with one step per instant (supporting multiple clocks via `tick_<clk>` inputs) and trace lemmas.
+
+* **`Cells`** — Semantics for Yosys word-level cells built on fast compiled primitives, each proved equal to core `BitVec`.
+
+* **`Equiv`** — Tactics for equivalence proofs between generated models (`model_reduce`, `cells_simp`, `cone_eq`, with `bv_decide`).
+
+* **`Invariant`** — Invariant certificates (`Machine.always_of_inv`, `_under` assumptions) and contracts between cuts (`Machine.contract`).
+
+* **`Protocol` / `Scenario` / `Loop`** — Sound bounded protocol checker, directed-test-to-theorem lifting, and closed-loop verification with reactive peers (e.g., I2C ACKs, handshakes).
+
+* **`Refine`** — Optional refinement (`BoundedRefines` and step `Simulation`) allowing a fast reference model to stand in for a slower one.
+
+* **`Expect` / `Stim`** — Output predicates and stimulus builders (UART frames, Manchester encoding, clocked buses, open-drain lines, golden waveforms).
+
+*(Most of the Lean layer was generalized from the Metronome chip's verification; see `docs/HARVEST.md` for details.)*
+
+### Python Frontend (`frontend/asiclib/`)
+
+* **`doctor` / `elaborate` / `inventory`** — Environment checks and a fixed, normalizing Yosys recipe that reports cells, registers, memories, clock domains, blackboxes, and formal cells against the emitter's supported subset.
+
+* **`gen` / `difftest`** — Emits the Lean model and differentially tests it against `iverilog` on random stimulus.
+
+* **`cuts`** — With `[cuts]` configured, emits a composed model and a Lean-checked proof that it equals the flat model.
+
+* **`prove`** — Proves embedded `assert`s using `pono` (IC3) to discover inductive invariants that Lean then re-proves. Supports `--cuts` to prove each cut once and emit contracts.
+
+* **`netlist`** — Proves RTL equivalent to its gate-level netlist using Liberty `function`/`ff` cell definitions, matching flops to RTL register bits by name or simulated values.
+
+## Using ASIClib in Another Lean Project
+
+The Lean package is named `asiclib` in `lakefile.toml` and exposes the `ASIClib` (proved library) and `ASIClibTest` (smoke tests) targets. Add it to your `lakefile.toml`:
+
+```
+[[require]]
+name = "asiclib"
+git = "https://github.com/brentius/asiclib.git"
+rev = "main"      # pin a tag or commit for reproducibility
+
+```
+
+Run `lake update`, then import `ASIClib.Machine`, `ASIClib.Invariant`, `ASIClib.Equiv`, etc.
+
+Because the Python frontend invokes `lake env lean` inside a Lean project, if you install `asiclib` outside this checkout you must point `ASICLIB_LEAN_ROOT` to this repository or to your own Lake project directory:
+
+```
+export ASICLIB_LEAN_ROOT=/path/to/asiclib
+
+```
+
+## Project Status
+
+See `docs/PLAN.md` for the full roadmap.
+
+* **M0–M2 (Done):** Project skeleton, Lean emitter, Yosys cell semantics, and differential testing.
+
+* **M3 (Done):** Compositional cuts with a Lean-checked proof that the composed model equals the flat model.
+
+* **M4 (Done):** Invariant certificates for embedded assertions and contracts between cuts.
+
+* **M5 (Done):** RTL ≡ gate-level netlist equivalence on Liberty cells.
+
+* **M6 (Done):** Clock gates, latches on gated clocks, general level-sensitive latches, declared clock ratios, design views, and multiple clock domains.
+
+* **M7 (In Progress):**
+
+  * `clients/ns_mu`: The `ns_mu` accelerator core (10k registers) has its synthesis view proved equal to its simulation view; real-data differential testing also uncovered a silent Yosys front-end bug in its RTL.
+
+  * `clients/metronome`: Metronome v4.0 (including its 2,112-latch configuration bank) is modeled and differentially tested.
+
+## Repository Layout
+
+```
+lean/ASIClib/        Core Lean library (generic theorems; no native_decide)
+lean/ASIClibTest/    Smoke tests and examples (instances use native_decide)
+frontend/asiclib/    Python CLI, config, Yosys driver, netlist IR, and inventory
+frontend/tests/      Frontend pytest suite
+examples/            Example designs with design.toml
+clients/metronome/   Metronome adapter (built against a Metronome checkout)
+docs/                Roadmap (PLAN.md) and harvest log (HARVEST.md)
+
 ```
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See `LICENSE` and `NOTICE` for details.

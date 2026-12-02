@@ -53,6 +53,7 @@ equiv = []                      # other design.toml files (revisions, views) to 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import tomllib
 
@@ -86,6 +87,34 @@ class Design:
     netlist_stimulus: Path | None = None
 
 
+_TABLE_FIELDS = {
+    "design": {"name": str, "top": str, "sources": list, "include_dirs": list,
+               "defines": dict, "synthesis": bool},
+    "reset": {"port": str, "active_low": bool},
+    "cuts": {"modules": list},
+    "blackboxes": {"modules": list},
+    "netlist": {"sources": list, "liberty": list, "top": str, "stimulus": str},
+}
+
+
+def _validate_table(raw, where: str, fields: dict | None = None) -> None:
+    if not isinstance(raw, dict):
+        raise ASIClibError(f"{where} must be a table")
+    if fields is None:
+        return
+    for name, value in raw.items():
+        if name not in fields:
+            raise ASIClibError(f"{where}: unknown key {name!r}")
+        expected = fields[name]
+        types = expected if isinstance(expected, tuple) else (expected,)
+        if type(value) not in types:
+            raise ASIClibError(f"{where}: {name} has the wrong type")
+        if isinstance(value, str) and not value:
+            raise ASIClibError(f"{where}: {name} must be a non-empty string")
+        if isinstance(value, list) and not all(isinstance(item, str) and item for item in value):
+            raise ASIClibError(f"{where}: {name} must be a list of non-empty strings")
+
+
 def _expand(root: Path, patterns: list[str]) -> list[Path]:
     files: list[Path] = []
     for pattern in patterns:
@@ -105,7 +134,7 @@ def load(path: str | Path) -> Design:
     path = Path(path).resolve()
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         raise ASIClibError(f"{path}: {exc}") from exc
     root = path.parent
     design = data.get("design")
@@ -115,14 +144,19 @@ def load(path: str | Path) -> Design:
     unknown = set(data) - known
     if unknown:
         raise ASIClibError(f"{path}: unknown sections {sorted(unknown)}")
+    for section, raw in data.items():
+        _validate_table(raw, f"{path}: [{section}]", _TABLE_FIELDS.get(section))
+    if not design["sources"]:
+        raise ASIClibError(f"{path}: [design] sources must list at least one path or glob")
+    reset = data.get("reset", {})
+    if reset and "port" not in reset:
+        raise ASIClibError(f"{path}: [reset] needs a port")
     clock_ports = _clocks(path, data.get("clock", {}))
     clock_relations = resolve_clock_relations(path, data.get("clock", {}), clock_ports)
     netlist = data.get("netlist", {})
-    if not isinstance(netlist, dict):
-        raise ASIClibError(f"{path}: [netlist] must be a table")
+    if netlist and not (netlist.get("sources") and netlist.get("liberty")):
+        raise ASIClibError(f"{path}: [netlist] needs both sources and liberty")
     stimulus = netlist.get("stimulus")
-    if stimulus is not None and (not isinstance(stimulus, str) or not stimulus):
-        raise ASIClibError(f"{path}: [netlist] stimulus must be a file path")
     return Design(
         name=design.get("name", design["top"]),
         top=design["top"],
@@ -133,15 +167,15 @@ def load(path: str | Path) -> Design:
         clock=clock_ports[0] if clock_ports else None,
         clock_ports=clock_ports,
         clock_relations=clock_relations,
-        reset=data.get("reset", {}).get("port"),
-        reset_active_low=bool(data.get("reset", {}).get("active_low", True)),
+        reset=reset.get("port"),
+        reset_active_low=reset.get("active_low", True),
         cuts=list(data.get("cuts", {}).get("modules", [])),
         blackboxes=list(data.get("blackboxes", {}).get("modules", [])),
         netlist=_expand(root, list(netlist.get("sources", []))),
         liberty=_expand(root, list(netlist.get("liberty", []))),
         netlist_top=netlist.get("top"),
         netlist_stimulus=root / stimulus if stimulus is not None else None,
-        synthesis=bool(design.get("synthesis", True)),
+        synthesis=design.get("synthesis", True),
         clock_gates=_clock_gates(path, data.get("clock_gates", {})),
         interfaces=protocols.parse(path, data.get("interfaces", {})),
         check=_check(path, root, data.get("check", {})),
@@ -154,11 +188,14 @@ STEPS = ("difftest", "reset", "prove", "interfaces", "cuts", "netlist", "equiv")
 
 
 def _check(path: Path, root: Path, raw: dict) -> dict:
-    for k, v in raw.items():
-        if k not in CHECK_KEYS:
-            raise ASIClibError(f"{path}: [check] unknown key {k!r}")
-        if not isinstance(v, CHECK_KEYS[k]):
-            raise ASIClibError(f"{path}: [check] {k} has the wrong type")
+    _validate_table(raw, f"{path}: [check]", CHECK_KEYS)
+    if raw.get("cycles", 500) < 1:
+        raise ASIClibError(f"{path}: [check] cycles must be positive")
+    if raw.get("reset_cycles", 2) < 0:
+        raise ASIClibError(f"{path}: [check] reset_cycles must be non-negative")
+    timeout = raw.get("timeout", 600)
+    if timeout <= 0 or (isinstance(timeout, float) and not math.isfinite(timeout)):
+        raise ASIClibError(f"{path}: [check] timeout must be finite and positive")
     bad = set(raw.get("skip", [])) - set(STEPS)
     if bad:
         raise ASIClibError(f"{path}: [check] skip: unknown steps {sorted(bad)} (steps: {', '.join(STEPS)})")
@@ -238,12 +275,14 @@ def resolve_clock_relations(path: str | Path, raw: dict, clock_ports: list[str])
 
 def _clock_gates(path: Path, raw: dict) -> dict[str, dict]:
     out = {}
+    fields = {"clock": str, "enable": (str, list), "gated": str}
     for name, spec in raw.items():
-        if not isinstance(spec, dict) or not {"clock", "enable", "gated"} <= set(spec):
-            raise ASIClibError(f"{path}: [clock_gates] {name} needs `clock`, `enable` and `gated` pins")
+        where = f"{path}: [clock_gates.{name}]"
+        _validate_table(spec, where, fields)
+        if not fields.keys() <= spec.keys() or not spec["enable"]:
+            raise ASIClibError(f"{where} needs `clock`, `enable` and `gated` pins")
         en = spec["enable"]
-        out[name] = {"clock": str(spec["clock"]), "enable": [en] if isinstance(en, str) else list(en),
-                     "gated": str(spec["gated"])}
+        out[name] = {**spec, "enable": [en] if isinstance(en, str) else list(en)}
     return out
 
 

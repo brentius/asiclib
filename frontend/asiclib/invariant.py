@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from subprocess import TimeoutExpired
 import tempfile
 import time
 
@@ -59,7 +60,10 @@ def run_checker(model: Model, work: Path, timeout: float = 600, engines=ENGINES)
     for engine, budget in plan:
         try:
             r = tools.run([pono, "-e", engine, "--show-invar", src], work, timeout=budget)
-        except Exception as exc:  # timeout
+        except TimeoutExpired as exc:
+            logs.append(f"[{engine}] {tools.timeout_log(exc)}")
+            continue
+        except OSError as exc:
             logs.append(f"[{engine}] {exc}")
             continue
         out = r.stdout

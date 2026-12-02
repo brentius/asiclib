@@ -223,10 +223,12 @@ def _design(tmp_path: Path, name: str, rtl: str, gl: str) -> config.Design:
 
 def test_netlist_uses_configured_stimulus_on_both_models(tmp_path, monkeypatch):
     (tmp_path / "rtl.v").write_text(FSM_RTL, encoding="utf-8")
+    (tmp_path / "demo.lib").touch()
     (tmp_path / "stim.txt").write_text("d\n0\n3\n2\n1\n", encoding="utf-8")
     cfg = tmp_path / "design.toml"
     cfg.write_text('[design]\ntop = "fsm3"\nsources = ["rtl.v"]\n'
-                   '[netlist]\nstimulus = "stim.txt"\n', encoding="utf-8")
+                   '[netlist]\nsources = ["rtl.v"]\nliberty = ["demo.lib"]\nstimulus = "stim.txt"\n',
+                   encoding="utf-8")
     design = config.load(cfg)
     assert design.netlist_stimulus == tmp_path / "stim.txt"
 
@@ -391,6 +393,24 @@ def test_wide_register_value_set_from_counterexample(tmp_path):
     assert "q == 0#16" in text and "q == 65535#16" in text
 
 
+@needs_tools
+def test_output_equivalence_guides_invariant_search(tmp_path):
+    # The state map commutes for every state. Only the output simplifies
+    # w[15] | w[14] to w[14], which needs the walking-one invariant.
+    rtl = WIDE_RTL.replace("assign q = w;", "assign q = {w[15:1], w[15] | w[14]};")
+    gate = WIDE_GL.replace(_WIDE_MID, "\n".join(
+        f"  assign o[{i}] = w[{i - 1}];" for i in range(1, 16)
+    )).replace("assign q = w;", "assign q = {w[15:1], w[14]};")
+    design = _design(tmp_path, "wide", rtl, gate)
+    _, result = netlist_eq.prove(design, tmp_path / "w")
+    assert result.ok, result.render()
+    assert "Probe0_outputs.lean: FAILED" in result.notes
+    text = (tmp_path / "w" / "GlCheck.lean").read_text(encoding="utf-8")
+    assert "theorem rtl_eq_netlist :" in text
+    invariant = text.split("def inv (s :", 1)[1].split("theorem inv_init", 1)[0]
+    assert "w == 0#16" in invariant and "w == 65535#16" in invariant
+
+
 def test_counterexample_parser():
     """`bv_decide` prints `s.partN.name = v#w`; the parser maps it back."""
     text = """
@@ -399,17 +419,21 @@ def test_counterexample_parser():
     s.u_dr = 254#8
     s.flag = true
     i.rst_n = 1#1
+    Consider the following assignment:
+    s.part1.u_host_st = 3#3
+    s.flag = false
+    s.u_dr = -2#8
     """
     found = netlist_eq.counterexamples(text)
-    assert found["part1.u_host_st"] == (7, 3)
-    assert found["u_dr"] == (254, 8)
-    assert found["flag"] == (1, 1)
+    assert found["part1.u_host_st"] == {7, 3}
+    assert found["u_dr"] == {254}
+    assert found["flag"] == {0, 1}
     assert "rst_n" not in found
 
 
 def test_timed_out_probe_keeps_completed_counterexamples(tmp_path, monkeypatch):
     chunk = [netlist_eq.FlopMatch(f"q{k}", f"q{k}", "q", k, False, "q") for k in range(9)]
-    monkeypatch.setattr(netlist_eq, "_group_chunks", lambda matches: [(0, matches)])
+    monkeypatch.setattr(netlist_eq, "_group_chunks", lambda matches: [(0, matches), (1, matches)])
     monkeypatch.setattr(netlist_eq, "_probe_model", lambda *args: [])
     monkeypatch.setattr(tools, "require", lambda name: Path(name))
     monkeypatch.setattr(tools, "lean_root", lambda: tmp_path)
@@ -417,14 +441,21 @@ def test_timed_out_probe_keeps_completed_counterexamples(tmp_path, monkeypatch):
     def simulate_lean(command, cwd, timeout, **kwargs):
         if "-o" in command:
             return CompletedProcess(command, 0, "")
-        raise TimeoutExpired(command, timeout, output=b"s.q = 255#9\n")
+        if command[-1].name == "Probe0_0.lean":
+            return CompletedProcess(command, 1, "s.q = 0#9\ns.q = 1#9\n")
+        raise TimeoutExpired(command, timeout, output=b"s.q = 255#9\ns.q = 1#9\n")
 
     monkeypatch.setattr(tools, "run", simulate_lean)
-    failing, assignments, _ = netlist_eq._probe_steps(
-        None, chunk, "", "", [], [], [], (), "true", "Rtl", "Gate", "Eq", tmp_path, 0,
+    failing, assignments, _ = netlist_eq._probe_obligations(
+        SimpleNamespace(outputs=[]), chunk, "", "", [], [], [], (),
+        "true", "Rtl", "Gate", "Eq", tmp_path, 0,
     )
-    assert failing == ["Probe0_0.lean"]
-    assert assignments == {"q": (255, 9)}
-    source = tmp_path / "invariant" / failing[0]
-    assert "theorem probe0_8" in source.read_text(encoding="utf-8")
+    assert failing == ["Probe0_0.lean", "Probe0_1.lean"]
+    assert assignments == {"q": {0, 1, 255}}
+    rtl = SimpleNamespace(states=[SimpleNamespace(name="q", width=9)], memories=[], instances=[])
+    monkeypatch.setattr(netlist_eq, "VALUE_SETS_ENABLED", True)
+    candidates = netlist_eq._guidance_candidates(rtl, assignments, {"q": {0, 1}}, set())
+    assert any(c.desc == "q in {0,1}" for c in candidates)
+    source = tmp_path / "invariant" / failing[1]
+    assert "theorem probe1_8" in source.read_text(encoding="utf-8")
     assert "timed out" in source.with_suffix(".log").read_text(encoding="utf-8")

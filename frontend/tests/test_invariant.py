@@ -6,6 +6,7 @@ These run Yosys, pono and Lean, so they are skipped when a tool is missing.
 from __future__ import annotations
 
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 import pytest
 
@@ -49,6 +50,20 @@ def _model(tmp_path: Path, top: str, text: str, **kw) -> ir.Model:
     for k, v in kw.items():
         setattr(design, k, v)
     return ir.build(elaborate(design, tmp_path / "yosys"), design)
+
+
+def test_checker_timeout_retains_engine_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(invariant, "find_pono", lambda: Path("pono"))
+    monkeypatch.setattr(invariant.btor, "emit", lambda _: "")
+
+    def time_out(command, cwd, timeout):
+        raise TimeoutExpired(command, timeout, output=b"engine progress\n")
+
+    monkeypatch.setattr(tools, "run", time_out)
+    result = invariant.run_checker(None, tmp_path, timeout=0.5, engines=("ic3bits",))
+    assert result.status == "unknown"
+    assert "[ic3bits]" in result.log and "timed out after 0.5 seconds" in result.log
+    assert result.log.splitlines()[-1] == "engine progress"
 
 
 @needs_tools

@@ -4,6 +4,32 @@ This is the user-facing contract. [PLAN.md](PLAN.md) is the design rationale and
 milestone log; this file says what you write, what you run, and what a PASS
 claims.
 
+## v1 support scope
+
+ASIClib verifies synthesizable Verilog and SystemVerilog in the subset accepted
+by its Yosys elaboration recipe and Lean model emitter. Run `inventory` for an
+initial cell and clock check and `asiclib check` for the checks applicable to a
+specific design. Passing the inventory step establishes that the initial
+screen passed. Model construction and individual proof steps apply additional
+restrictions.
+
+| Area | Supported scope and limits |
+|---|---|
+| RTL models | Supported Yosys word-level combinational logic, flip-flops and `$mem_v2` memories with supported read ports and synchronous writes. Multiple drivers, tri-state or inout ports, combinational cycles, set/reset latches, flops with separate asynchronous set and reset, and asynchronous-load flops are outside the model. |
+| Clocks and latches | Single-clock stepping, declared rising-edge clock domains, and supported declared clock gates. General level-sensitive latches require an acyclic transparent network in a single-clock or clockless design. Declared clock ratios apply to assertions and generated simulation stimulus. Cuts, revision equivalence and netlist equivalence reject those ratios. |
+| Assertions and interfaces | Safety proofs for supported embedded assertions and the listed valid/ready, request/acknowledge, APB, AXI-Lite and sampled SPI rules. The model checker requires a flat design and has a narrower cell subset, including a restriction on memories. Liveness, coverage, full protocol compliance and physical timing are outside this scope. |
+| Equivalence | Supported hierarchy cuts, revisions or views with compatible ports and state, and Liberty-based gate netlists with supported cells and a provable state correspondence. Gate-level state uses one-bit elements. Memory macros in gate netlists use declared blackbox boundaries with matching interfaces. Proofs at those boundaries concern port behavior under the modelled inputs. |
+
+The model describes sampled digital behavior. It uses the initial-state and
+undefined-value conventions in [section 4](#4-the-model-and-its-semantics).
+For gate-level proofs with declared blackboxes, use the standalone `netlist`
+command. The `check` workflow stops when its inventory flags a blackbox.
+Differential simulation covers the exercised inputs. A proof can exhaust
+its time budget on a design the emitter can model. Full RTL-to-netlist
+equivalence for [Metronome v2](../clients/metronome/README.md) remains open.
+See [ns_mu](../clients/ns_mu/README.md) for the synthesis-view comparison
+and datapath validation.
+
 ## 1. The workflow
 
 ```text
@@ -17,40 +43,66 @@ asiclib check rtl/design.toml     # 3. run every step that applies; report.md + 
 options, and are what `check` calls. The `reset` step runs only inside `check`
 (`--only reset` selects it).
 
-In CI, run `asiclib check design.toml --report out/`. The exit status is 0 only
-when every step is PASS or SKIP; publish `out/report.md`.
+### CI command and exit codes
+
+```text
+asiclib check design.toml --report out/ --json
+asiclib check design.toml --only reset --only netlist --report out/ --json
+```
+
+The stable v1 CI entry point is `asiclib check`. It accepts these flags.
+
+| Flag | Behavior |
+|---|---|
+| `--workdir DIR` | Keeps tool files in DIR. The default is `.asiclib` beside the design file. |
+| `--report DIR` | Writes `report.json` and `report.md` into DIR. The default is `report/` under the work directory. |
+| `--json` | Sends the same JSON object as `report.json` to stdout, with no progress lines. Both report files are still written. |
+| `--only STEP` | Repeat to select any of `difftest`, `reset`, `prove`, `interfaces`, `cuts`, `netlist`, or `equiv`. Inventory and model still gate the run. Unselected steps and selected steps excluded by `[check] skip` or missing a prerequisite are marked SKIP when the gates pass. |
+
+| Exit | Meaning |
+|---|---|
+| `0` | Both report files were written and every reported step is PASS or SKIP. |
+| `1` | Both report files were written and at least one step is FAIL or ERROR. |
+| `2` | Invalid command arguments, invalid top-level design configuration, or an error preparing the work or writing the reports. Read stderr. The report files may be absent, incomplete, or left over from an earlier run. |
+
+CI can archive both report files for exits 0 and 1. If a job requires a
+particular proof, also check that the named step's status is PASS. For
+example, selecting `--only netlist` for a design without a netlist yields
+SKIP for that step.
 
 ### The steps
 
 | # | Step | Runs when | PASS means | Tier |
 |---|---|---|---|---|
 | 1 | `inventory` | always | every cell kind in the elaborated design is modelled | – |
-| 2 | `model` | inventory passed | the Lean model `Gen.<Name>` builds (`State`, `Input`, `Output`, `init`, `next`, `out`) | – |
-| 3 | `difftest` | always | the model and iverilog agree on every output bit, every cycle, on random stimulus (an RTL `x` bit is a wildcard) | sanity |
+| 2 | `model` | inventory passed | the model representation for the Lean emitter was constructed | – |
+| 3 | `difftest` | selected and enabled | the model and iverilog agree on every output bit, every cycle, on random stimulus (an RTL `x` bit is a wildcard) | sanity |
 | 4 | `reset` | `[reset]` is declared | with the reset held active in every cycle, every register bit whose next value does not depend on an input or on a non-reset register reaches its constant within `[check] reset_cycles` cycles. One theorem per constant register field, kernel-checked. Registers still free after reset (ordinary datapath) are reported, not failed | 0 |
 | 5 | `prove` | the design has embedded `assert`s | every assertion holds on every cycle from `init`, under every stimulus that meets the top module's `assume`s. Theorem `always`, kernel-checked | 1 |
 | 6 | `interfaces` | `[interfaces]` is declared | every protocol rule the design owns holds on every cycle after reset, assuming the rules its environment owns. Theorem `always` on the monitored design | 1 |
 | 7 | `cuts` | `[cuts]` is declared | the composed model (cut modules as separate Lean models) equals the flat model. Theorem `composed_eq_flat` | 0 |
-| 8 | `netlist` | `[netlist]` is declared | the RTL and gate-level netlist produce the same outputs under every stimulus from corresponding states (`rtl_eq_netlist_from`), or from both modelled power-on states if those correspond (`rtl_eq_netlist`) | 0 |
+| 8 | `netlist` | gate sources and Liberty files are declared | the RTL and gate-level netlist produce the same outputs under every stimulus from corresponding states, subject to any initial RTL state invariant in `rtl_eq_netlist_from`. If the modelled power-on states correspond, `rtl_eq_netlist` starts from those states. | 0 |
 | 9 | `equiv` | `[check] equiv` lists designs | each listed revision or view has the same outputs as this one, under every stimulus. Theorem `a_eq_b` | 0 |
 
-Statuses:
+**PASS** means the named check met the condition above. **FAIL** means the
+inventory rejected a construct, a comparison found a disagreement, or a
+proof obligation failed. **SKIP** means a step was unselected, explicitly
+skipped, or inapplicable. **ERROR** means execution did not establish a result,
+for example because of a missing tool, a model-construction error, a tool
+timeout, or an inconclusive proof search. Logs include diagnostics and any
+partial tool output available for a timed-out subprocess.
 
-- **PASS**: a theorem checked by the Lean kernel, or (for difftest) agreement
-  with the simulator.
-- **FAIL**: a counterexample (the model checker's witness is in the report), a
-  disagreement (the first differing cycle and signal), or a proof that did not
-  check.
-- **SKIP**: the step does not apply, or `[check] skip` lists it.
-- **ERROR**: the step could not run (a tool is missing, an unsupported
-  construct, or a timeout without an answer). Never counted as a pass.
-
-`inventory` and `model` gate the rest: if either fails, nothing else runs.
+Steps appear in the table order. If inventory or model is FAIL or ERROR,
+the report ends at that gate. After both pass, a failed step does not stop
+later steps from running.
 
 ## 2. `design.toml`
 
 Paths are relative to the file. Every section except `[design]` is optional.
-Unknown sections and keys are errors, so a typo cannot silently drop a check.
+The documented sections, keys, types and defaults below are the v1
+configuration contract. Unknown sections and keys are configuration errors.
+A populated `[reset]` requires a port and a populated `[netlist]` requires
+both source and Liberty lists.
 
 `[netlist] stimulus` can supply directed inputs to distinguish state bits that
 look the same on random traffic. The file has a header of RTL input port names
@@ -101,11 +153,11 @@ ready = "m_ready"
 data = ["m_data", "m_last"]
 
 [check]                         # options for `asiclib check`
-cycles = 500                    # random difftest length
-reset_cycles = 2                # cycles the reset is held at the start of the difftest,
-                                # and the bound for the `reset` step
-seed = 1
-timeout = 600                   # seconds per model-checker engine
+cycles = 500                    # positive integer random difftest length
+reset_cycles = 2                # non-negative integer, initial forced reset cycles
+                                # and proof bound (the reset proof uses at least one cycle)
+seed = 1                        # integer seed for difftest
+timeout = 600                   # finite positive seconds per model-checker engine
 skip = []                       # any of: difftest, reset, prove, interfaces, cuts, netlist, equiv
 equiv = ["../rev_a/design.toml"]   # revisions or views to prove equal to this one
 ```
@@ -229,23 +281,33 @@ checked.
 A PASS is only as good as:
 
 1. **The Yosys front end** (`read_verilog -sv`), because both the model and any
-   Yosys-synthesised chip come from it. ASIClib rejects the front-end failure
-   modes it knows about: memories never written (dropped array writes), and a
-   general level-sensitive latch in a multi-clock design (a latch on a declared
-   clock gate is modelled, and a general latch in one clock domain is
-   difftested). The difftest against iverilog checks the rest on the stimulus
-   it runs.
+   Yosys-synthesised chip come from it. ASIClib rejects the unwritten memory
+   lanes that dropped array writes can leave behind. Differential simulation
+   compares the elaborated model with iverilog on the stimulus it runs.
 2. **`ASIClib.Cells`**, the meaning of each Yosys cell, differentially tested
    against iverilog.
 3. **The emitter**, covered by the difftest.
-4. **The Lean kernel**, plus the Lean compiler where `native_decide` is used
-   (compiled scenario checks only; no `check` step uses it).
+4. **The Lean kernel and, for compiled checks, the Lean compiler.**
+   `bv_decide` checks SAT certificates by compiled evaluation and can add
+   generated axioms to the resulting theorem. `native_decide` uses compiled
+   evaluation for scenario checks. Use Lean's `#print axioms` on a theorem
+   to inspect its dependencies.
+5. **The gate-level inputs**, including Yosys's interpretation of the supplied
+   Liberty cell models and the configured clock-gate and blackbox boundaries.
+   These inputs determine the model a netlist proof checks.
 
 The model checker (pono), the SAT solver behind `bv_decide`, the flop
-matching and the value traces are *untrusted*. They propose, and Lean checks.
-A wrong proposal makes a step FAIL; it cannot make one PASS.
+matching and the value traces are *untrusted* parts of proof search. Lean
+checks the resulting obligations against the generated model before a proof
+step can pass.
 
 ## 6. The report
+
+`report.json` is the stable machine-readable output for v1. Consumers can
+rely on the field names, types, step order, statuses, and exit semantics
+documented here. Consumers should tolerate additional fields and use the
+structured fields for decisions. Human-readable summaries, tool versions,
+and logs are diagnostic text.
 
 `report.json`:
 
@@ -258,5 +320,17 @@ A wrong proposal makes a step FAIL; it cannot make one PASS.
 }
 ```
 
-`report.md` holds the same content as a table, with the log of each FAIL or
-ERROR step. `source_sha256` names exactly the sources that were checked.
+`asiclib`, `design`, `top`, `source_sha256`, and `started` are strings.
+`design` is the path passed to `check` and `started` is a local ISO 8601
+timestamp. `source_sha256` is a lowercase SHA-256 digest of the ordered
+expanded RTL source basenames and contents, or the empty string when
+elaboration did not produce a digest. Record the other inputs separately
+for reproducibility, including include files, the design configuration,
+Liberty files, gate netlists, and comparison revisions.
+
+`ok` is a boolean matching exit 0 versus 1. `tools` has the keys `yosys`,
+`iverilog`, `lake`, and `pono`. A version is a string or `null` when
+unavailable. Each element of the `steps` array has string fields `name`,
+`status`, `summary`, and `log`, and a non-negative number `seconds`. The JSON
+log retains up to the last 20,000 characters. `report.md` is a human-readable
+table with excerpts from FAIL and ERROR logs.

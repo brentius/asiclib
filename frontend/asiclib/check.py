@@ -4,7 +4,7 @@ The workflow for a design.toml:
 
 1. **inventory**: the fixed Yosys recipe; is every cell kind modelled? If not,
    the report lists what is missing and stops.
-2. **model**: the Lean model is built (the same as `asiclib gen`).
+2. **model**: build the model representation used by the Lean emitter.
 3. **difftest**: the model against iverilog on random stimulus (catches a
    wrong model before anything is proved about it).
 4. **reset**: with the `[reset]` held active, every register bit whose next
@@ -29,6 +29,7 @@ from dataclasses import dataclass, field, replace
 import datetime
 import json
 from pathlib import Path
+from subprocess import TimeoutExpired
 import time
 import traceback
 
@@ -117,6 +118,9 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
                 s = fn()
             except ASIClibError as exc:
                 s = Step(name, ERROR, _first_line(str(exc)), log=str(exc))
+            except TimeoutExpired as exc:
+                s = Step(name, ERROR, f"tool timed out after {exc.timeout:g} seconds",
+                         log=tools.timeout_log(exc))
             except Exception as exc:  # a tool crash or a bug: report it, keep going
                 s = Step(name, ERROR, f"{type(exc).__name__}: {_first_line(str(exc))}",
                          log=traceback.format_exc())

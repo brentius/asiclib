@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "asiclib"
 dynamic = ["version"]
-description = "Certified verification for any RTL: Yosys netlists to Lean models, checked by the Lean kernel"
+description = "Formal verification for supported Yosys-elaborated RTL in Lean"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"

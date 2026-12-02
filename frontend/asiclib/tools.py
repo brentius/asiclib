@@ -108,6 +108,14 @@ def run(command: list[str | Path], cwd: str | Path, timeout: float = 900,
                           timeout=timeout, env=_env() | (env_overrides or {}), input=input)
 
 
+def timeout_log(exc: subprocess.TimeoutExpired) -> str:
+    """Include any combined tool output already captured before the timeout."""
+    output = exc.stdout or ""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    return str(exc) + ("\n" + output if output else "")
+
+
 def version(tool: str) -> str | None:
     path = find(tool)
     if path is None:

@@ -187,11 +187,11 @@ def parse(path, raw: dict) -> list[Interface]:
         if not isinstance(spec, dict):
             raise ASIClibError(f"{where} must be a table")
         proto = spec.get("protocol")
-        if proto not in PROTOCOLS:
+        if not isinstance(proto, str) or proto not in PROTOCOLS:
             raise ASIClibError(f"{where}: protocol must be one of {sorted(PROTOCOLS)}, not {proto!r}")
         p = PROTOCOLS[proto]
         role = spec.get("role")
-        if role not in p.roles:
+        if not isinstance(role, str) or role not in p.roles:
             raise ASIClibError(f"{where}: role must be one of {sorted(p.roles)}, not {role!r}")
         unknown = set(spec) - {"protocol", "role", "clock", *p.keys, *p.extra}
         if unknown:

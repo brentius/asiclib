@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+- Document the v1 support scope and the CI contract for `asiclib check`.
+  Configuration errors exit with status 2, and reports retain diagnostics
+  from timed-out proof tools.
 - Netlist proofs can infer and prove value-set invariants for RTL registers
   whose reachable values synthesis relies on. Counterexamples guide further
-  candidate selection.
+  candidate selection using all observed register values from failed step and
+  output checks.
 - Netlist state matching can use a directed input trace. Metronome v2 includes
   a generator for SPI traffic that exercises its host FSM.
 - Added APB transfer checks, per-channel AXI-Lite stall checks, and sampled

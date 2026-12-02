@@ -6,12 +6,14 @@ then read back through the Liberty cells' `function`/`ff` groups.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 
 import pytest
 
 from asiclib import config, netlist_eq, tools
+from asiclib.cli import main
 from asiclib.errors import ASIClibError
 from asiclib.netlist import Cell, Module, coarsen
 
@@ -76,16 +78,37 @@ def test_examples_synthesised(tmp_path, example, top):
 
 
 @needs_tools
-def test_mutant_netlist_fails(tmp_path):
+def test_mutant_netlist_fails(tmp_path, capsys):
     design = config.load(REPO / "examples" / "uart_tx" / "design.toml")
     text = design.netlist[0].read_text(encoding="utf-8")
     mutated, n = re.subn(r"\bNAND2x1\b", "NOR2x1", text, count=1)
     assert n == 1
     bad = tmp_path / "bad.v"
     bad.write_text(mutated, encoding="utf-8")
-    design.netlist = [bad]
-    _, result = netlist_eq.prove(design, tmp_path / "w")
-    assert not result.ok
+    manifest = tmp_path / "design.toml"
+    manifest.write_text(f"""
+[design]
+top = "uart_tx"
+sources = ["{design.sources[0].as_posix()}"]
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst_n"
+
+[netlist]
+sources = ["bad.v"]
+liberty = ["{LIB.as_posix()}"]
+""", encoding="utf-8")
+    out = tmp_path / "reports"
+    assert main(["check", str(manifest), "--only", "netlist", "--report", str(out), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report == json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert report["ok"] is False
+    step = next(s for s in report["steps"] if s["name"] == "netlist")
+    assert step["status"] == "FAIL" and step["log"]
+    assert "## netlist: FAIL" in (out / "report.md").read_text(encoding="utf-8")
 
 
 @needs_tools
