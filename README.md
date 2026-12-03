@@ -1,12 +1,17 @@
 # ASIClib
 
-ASIClib converts a Yosys-elaborated netlist into an exact, step-by-step Lean model of your hardware (state, inputs, outputs, and single or multi-clock edges) and proves properties about it inside Lean. Untrusted engines (SAT solvers, IC3 model checkers, compiled checkers) do the heavy lifting of searching, while the Lean kernel independently verifies every result. This keeps the trusted computing base small: just the cell semantics, the frontend, and the Lean kernel.
+ASIClib converts supported Yosys-elaborated Verilog and SystemVerilog into a
+step-by-step Lean model of the hardware's state, inputs, outputs, and clock
+edges. SAT solvers and IC3 model checkers search for proofs about that model.
+Lean checks the resulting obligations, using compiled evaluation for SAT
+certificate validation. See the [support scope](docs/SPEC.md#v1-support-scope)
+and [trusted base](docs/SPEC.md#5-the-trusted-base) for the release limits.
 
 Most hardware workflows don't have a formal specification - instead, they have RTL, a few assertions, testbenches, standard interfaces, and maybe a golden model. ASIClib meets you where you are, proving properties that require no statement of intent and harvesting intent from artifacts already in your repo:
 
 | Tier | Property Source | Examples | 
 | ----- | ----- | ----- | 
-| **0** | None | RTL ≡ gate-level netlist; revision A ≡ revision B; reset reaches a defined state; memory indices stay in range | 
+| **0** | None | RTL ≡ gate-level netlist, revision A ≡ revision B, reset convergence |
 | **1** | Already in the workflow | Embedded `assert`/`assume`; standard port interfaces (e.g., valid/ready); directed tests proved over all data | 
 | **2** | Optional | Reference models; hand-written specifications with refinement proofs | 
 
@@ -38,7 +43,10 @@ asiclib doctor
 
 ## Quick Start
 
-Start with the UART verification tutorial to run a check and inspect the proof and report. See the specification for the full `design.toml` format and what each `PASS` claims, and the changelog for release history.
+Start with the [UART verification tutorial](docs/TUTORIAL.md) to run a check
+and inspect the proof and report. The [specification](docs/SPEC.md) covers
+`design.toml` and the [CI contract](docs/SPEC.md#ci-command-and-exit-codes).
+See the [changelog](CHANGELOG.md) for release history.
 
 ### 1. Scaffold a project from existing RTL
 
@@ -169,13 +177,17 @@ See `docs/PLAN.md` for the full roadmap.
 
 * **M5 (Done):** RTL ≡ gate-level netlist equivalence on Liberty cells.
 
-* **M6 (Done):** Clock gates, latches on gated clocks, general level-sensitive latches, declared clock ratios, design views, and multiple clock domains.
+* **M6:** Clock gates, latches on gated clocks, general level-sensitive latches,
+  declared clock ratios, design views, and multiple clock domains. See the
+  [roadmap](docs/PLAN.md#milestones) for remaining cell support.
 
 * **M7 (In Progress):**
 
   * `clients/ns_mu`: The `ns_mu` accelerator core (10k registers) has its synthesis view proved equal to its simulation view; real-data differential testing also uncovered a silent Yosys front-end bug in its RTL.
 
-  * `clients/metronome`: Metronome v4.0 (including its 2,112-latch configuration bank) is modeled and differentially tested.
+  * [Metronome](clients/metronome/README.md): Metronome v4.0 and its 2,112-latch
+    configuration bank are modeled and differentially tested. Full
+    RTL-to-netlist equivalence for Metronome v2 remains open.
 
 ## Repository Layout
 

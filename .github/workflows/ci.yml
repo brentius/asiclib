@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-python@v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.11"
       - name: Install OSS CAD Suite
         uses: YosysHQ/setup-oss-cad-suite@v4
         with:
@@ -73,3 +73,30 @@ jobs:
           python -m pip install -e ".[test]"
       - name: Tests
         run: python -m pytest -q
+      - name: Build and verify Python distributions
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: |
+          python -m pip install build twine
+          dist_dir="$RUNNER_TEMP/asiclib-dist"
+          python -m build --outdir "$dist_dir"
+          python -m twine check --strict "$dist_dir"/*
+          export ASICLIB_LEAN_ROOT="$GITHUB_WORKSPACE"
+          unset PYTHONPATH
+          cd "$RUNNER_TEMP"
+          for package in "$dist_dir"/*.whl "$dist_dir"/*.tar.gz; do
+            package_name="$(basename "$package")"
+            smoke_dir="$RUNNER_TEMP/smoke-$package_name"
+            python -m venv "$smoke_dir/venv"
+            "$smoke_dir/venv/bin/python" -m pip install --no-deps "$package"
+            "$smoke_dir/venv/bin/asiclib" --version
+            "$smoke_dir/venv/bin/asiclib" check "$GITHUB_WORKSPACE/examples/uart_tx/design.toml" \
+              --only netlist --workdir "$smoke_dir" --json
+            "$smoke_dir/venv/bin/python" -c '
+          import json
+          import sys
+          from pathlib import Path
+
+          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert next(s["status"] for s in report["steps"] if s["name"] == "netlist") == "PASS"
+          ' "$smoke_dir/report/report.json"
+          done
