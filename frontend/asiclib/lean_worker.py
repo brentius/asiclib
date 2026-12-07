@@ -28,6 +28,18 @@ _POOL_LIMIT = min(4, os.cpu_count() or 1)
 _CONDITION = Condition()
 
 
+def _pool_limit() -> int:
+    value = os.environ.get("ASICLIB_LEAN_WORKERS")
+    if value is not None:
+        try:
+            limit = int(value.strip())
+        except ValueError:
+            return _POOL_LIMIT
+        if limit >= 1:
+            return limit
+    return _POOL_LIMIT
+
+
 def _executable(root: Path) -> Path:
     return root / ".lake" / "build" / "bin" / (
         "asiclib-worker.exe" if os.name == "nt" else "asiclib-worker")
@@ -214,7 +226,7 @@ def _request(root: Path, job: dict, timeout: float) -> dict:
                 worker.close()
                 pool.workers.remove(worker)
             else:
-                if len(pool.workers) >= _POOL_LIMIT:
+                if len(pool.workers) >= _pool_limit():
                     _CONDITION.wait(remaining)
                     continue
                 worker = _Worker(root)

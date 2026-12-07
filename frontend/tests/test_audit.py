@@ -1,17 +1,18 @@
 """Auditing generated proofs: the Lean theorem audit and the non-vacuity check.
 
-The unit tests need no tools. The Lean tests run `lake env lean` on small files that
-call `#asiclib_audit*`; the non-vacuity tests run Yosys and pono.
+The unit tests need no tools. The Lean tests check small files that call
+`#asiclib_audit*`; the non-vacuity tests run Yosys and pono.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import subprocess
 
 import pytest
 
-from asiclib import audit, config, ir, protocols, tools
+from asiclib import audit, config, ir, lean_worker, protocols, tools
 from asiclib.yosys import elaborate
 
 REPO = Path(__file__).resolve().parents[2]
@@ -101,8 +102,10 @@ def test_parse_audit_duplicate_records_must_agree():
 
 def _lean(tmp_path: Path, body: str, header: str = "import ASIClib\n"):
     src = tmp_path / "Audited.lean"
-    src.write_text(header + "\nset_option autoImplicit false\n\n" + body + "\n", encoding="utf-8")
-    return tools.run([tools.require("lake"), "env", "lean", src], tools.lean_root(), timeout=900)
+    text = header + "\nset_option autoImplicit false\n\n" + body + "\n"
+    src.write_text(text, encoding="utf-8")
+    ok, out = lean_worker.check(src, text, module_name="Audited", timeout=900)
+    return subprocess.CompletedProcess(["lean_worker"], 0 if ok else 1, out)
 
 
 RR_ALWAYS = """

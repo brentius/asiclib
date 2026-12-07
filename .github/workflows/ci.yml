@@ -26,10 +26,10 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
       - name: Install ASIClib
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[test]"
+        run: python -m pip install -e ".[test]"
       - name: Check the console script
         run: asiclib --version
       - name: Tests
@@ -44,54 +44,71 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
       - name: Install OSS CAD Suite
         uses: YosysHQ/setup-oss-cad-suite@v4
         with:
           # Push and PR builds stay pinned. The canary tracks the latest nightly.
           version: ${{ (github.event_name != 'schedule' && inputs.suite != 'latest') && '2026-10-22' || '' }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Cache ~/.elan
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.elan
+          key: ${{ runner.os }}-elan-${{ hashFiles('lean-toolchain') }}
       - name: Install elan
         # `set -o pipefail`: a failed download must fail this step, not the next one.
         run: |
           set -o pipefail
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-            | sh -s -- -y --default-toolchain none
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+              | sh -s -- -y --default-toolchain none
+          fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" --version
       - name: Cache .lake
         uses: actions/cache@v6.1.0
         with:
           path: .lake
-          key: ${{ runner.os }}-lake-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.toml') }}
+          key: ${{ runner.os }}-lake-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.toml', 'lean/**/*.lean') }}
           restore-keys: |
             ${{ runner.os }}-lake-
       - name: Build the Lean library
         run: lake build
       - name: Install ASIClib
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[test]"
+        run: python -m pip install -e ".[test]"
       - name: Tests
-        run: python -m pytest -q
+        # `loadscope` keeps each module on one xdist worker, so its asiclib-worker stays warm.
+        # The inner pools are capped to avoid oversubscribing the 4-core runner.
+        env:
+          ASICLIB_LEAN_WORKERS: "1"
+          ASICLIB_PROOF_WORKERS: "2"
+        run: python -m pytest -q -n auto --dist loadscope
       - name: Build and verify Python distributions
         if: github.event_name == 'push' || github.event_name == 'pull_request'
         run: |
+          set -euo pipefail
           python -m pip install build twine
           dist_dir="$RUNNER_TEMP/asiclib-dist"
           python -m build --outdir "$dist_dir"
           python -m twine check --strict "$dist_dir"/*
           export ASICLIB_LEAN_ROOT="$GITHUB_WORKSPACE"
+          export ASICLIB_LEAN_WORKERS=1
           unset PYTHONPATH
           cd "$RUNNER_TEMP"
+          # Smoke-test the packages in parallel, then fail if any one of them failed.
+          pids=()
           for package in "$dist_dir"/*.whl "$dist_dir"/*.tar.gz; do
-            package_name="$(basename "$package")"
-            smoke_dir="$RUNNER_TEMP/smoke-$package_name"
-            python -m venv "$smoke_dir/venv"
-            "$smoke_dir/venv/bin/python" -m pip install --no-deps "$package"
-            "$smoke_dir/venv/bin/asiclib" --version
-            "$smoke_dir/venv/bin/asiclib" check "$GITHUB_WORKSPACE/examples/uart_tx/design.toml" \
-              --only netlist --workdir "$smoke_dir" --json
-            "$smoke_dir/venv/bin/python" -c '
+            (
+              package_name="$(basename "$package")"
+              smoke_dir="$RUNNER_TEMP/smoke-$package_name"
+              python -m venv "$smoke_dir/venv"
+              "$smoke_dir/venv/bin/python" -m pip install --no-deps "$package"
+              "$smoke_dir/venv/bin/asiclib" --version
+              "$smoke_dir/venv/bin/asiclib" check "$GITHUB_WORKSPACE/examples/uart_tx/design.toml" \
+                --only netlist --workdir "$smoke_dir" --json
+              "$smoke_dir/venv/bin/python" -c '
           import json
           import sys
           from pathlib import Path
@@ -99,4 +116,11 @@ jobs:
           report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
           assert next(s["status"] for s in report["steps"] if s["name"] == "netlist") == "PASS"
           ' "$smoke_dir/report/report.json"
+            ) &
+            pids+=("$!")
           done
+          rc=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || rc=1
+          done
+          exit "$rc"
