@@ -320,7 +320,7 @@ def test_cutpoint_dependencies_must_abstract_safely(solver):
     assert [cp.deps for cp in cuts] == [(), (1,), ()]
 
 
-def test_houdini_timeout_raises_unsupported_for_fallback(monkeypatch):
+def test_houdini_timeout_raises_unsupported_for_fallback(solver, monkeypatch):
     rtl = _model("RTL", states=[StateVar("a", 2, "a", next="same")],
                  nodes=[Node("same", 2, "bus", [_ref("s", "a", 2)])])
     cands = [_Candidate(lambda s: f"(= {s('a')} #b00)")]
