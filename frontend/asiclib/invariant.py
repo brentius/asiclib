@@ -2,7 +2,7 @@
 invariant, Lean re-proves it.
 
 1. The flat model goes to BTOR2 (`asiclib.btor`), property = its `assert`s.
-2. pono (IC3: `mbic3`, then `ic3bits`) proves it and prints the inductive
+2. pono races the IC3 engines `mbic3` and `ic3bits` to find an inductive
    invariant as an SMT-LIB term over the `State` field names.
 3. The term becomes a Lean `inv : State → Bool`, and the emitted file proves
    `inv_init`, `inv_step` and `inv_prop` with `bv_decide`, and from them
@@ -15,14 +15,17 @@ and emits nothing.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
+import subprocess
 from subprocess import TimeoutExpired
 import tempfile
+from threading import Lock
 import time
 
-from asiclib import btor, emit_lean, tools
+from asiclib import audit, btor, emit_lean, lean_worker, tools
 from asiclib.errors import ASIClibError, Unsupported
 from asiclib.ir import Model
 
@@ -48,10 +51,81 @@ def find_pono():
     return path
 
 
+def _checker_answer(model: Model, engine: str, out: str, logs: list[str]) -> CheckerResult | None:
+    logs.append(f"[{engine}]\n{out}")
+    lines = [line.strip() for line in out.splitlines()]
+    if "sat" in lines:
+        return CheckerResult("refuted", engine, None, "\n".join(logs))
+    if "unsat" in lines:
+        inv = next((line[len("INVAR:"):].strip() for line in lines if line.startswith("INVAR:")), None)
+        if inv:
+            # Some pono versions promote inputs to state. Reject invariants over them.
+            try:
+                to_lean(model, inv)
+            except Unsupported as exc:
+                logs.append(f"[{engine}] invariant not usable: {exc}; trying the next engine")
+            else:
+                return CheckerResult("proved", engine, inv, "\n".join(logs))
+    return None
+
+
+def _race_engines(model: Model, work: Path, src: Path, pono: str | Path, timeout: float,
+                  engines) -> CheckerResult:
+    logs: list[str] = []
+    running: set[subprocess.Popen] = set()
+    lock = Lock()
+    stopped = False
+    env = tools._env()
+
+    def run(engine: str) -> str:
+        with lock:
+            if stopped:
+                return ""
+            process = subprocess.Popen([str(pono), "-e", engine, "--show-invar", str(src)],
+                                       cwd=work, env=env, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                       errors="replace")
+            running.add(process)
+        try:
+            return process.communicate(timeout=timeout)[0]
+        except TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        finally:
+            with lock:
+                running.discard(process)
+
+    with ThreadPoolExecutor(max_workers=len(engines)) as pool:
+        futures = {pool.submit(run, engine): engine for engine in engines}
+        try:
+            for future in as_completed(futures):
+                engine = futures[future]
+                try:
+                    out = future.result()
+                except TimeoutExpired as exc:
+                    logs.append(f"[{engine}] {tools.timeout_log(exc)}")
+                    continue
+                except OSError as exc:
+                    logs.append(f"[{engine}] {exc}")
+                    continue
+                answer = _checker_answer(model, engine, out, logs)
+                if answer is not None:
+                    return answer
+        finally:
+            with lock:
+                stopped = True
+                for process in running:
+                    process.kill()
+    return CheckerResult("unknown", "", None, "\n".join(logs))
+
+
 def run_checker(model: Model, work: Path, timeout: float = 600, engines=ENGINES) -> CheckerResult:
     pono = find_pono()
     src = work / "model.btor"
     src.write_text(btor.emit(model), encoding="utf-8")
+    if not tools.is_run_patched() and len(engines) > 1:
+        return _race_engines(model, work, src.resolve(), pono, timeout, engines)
     logs = []
     # engines differ by orders of magnitude per design (mbic3 can stall where ic3bits
     # takes a second): every engine gets a short budget first, then the full one
@@ -66,22 +140,9 @@ def run_checker(model: Model, work: Path, timeout: float = 600, engines=ENGINES)
         except OSError as exc:
             logs.append(f"[{engine}] {exc}")
             continue
-        out = r.stdout
-        logs.append(f"[{engine}]\n{out}")
-        lines = [l.strip() for l in out.splitlines()]
-        if "sat" in lines:
-            return CheckerResult("refuted", engine, None, "\n".join(logs))
-        if "unsat" in lines:
-            inv = next((l[len("INVAR:"):].strip() for l in lines if l.startswith("INVAR:")), None)
-            if inv:
-                # some pono versions promote inputs to state and return an invariant over
-                # them; that is not a state invariant, so ask the next engine
-                try:
-                    to_lean(model, inv)
-                except Unsupported as exc:
-                    logs.append(f"[{engine}] invariant not usable: {exc}; trying the next engine")
-                    continue
-                return CheckerResult("proved", engine, inv, "\n".join(logs))
+        answer = _checker_answer(model, engine, r.stdout, logs)
+        if answer is not None:
+            return answer
     return CheckerResult("unknown", "", None, "\n".join(logs))
 
 
@@ -309,12 +370,14 @@ def emit_cert(model: Model, ns: str, inv_lean: str, defs: list[str], engine: str
 
 @dataclass
 class ProveResult:
-    status: str        # "proved" | "refuted" | "unknown" | "lean-failed"
+    status: str        # "proved" | "refuted" | "unknown" | "lean-failed" | "vacuous"
     engine: str
     invariant: str | None
     lean_text: str | None
     seconds: float
     log: str
+    axioms: list[str] = field(default_factory=list)
+    vacuity: str = ""
 
     @property
     def ok(self) -> bool:
@@ -325,12 +388,13 @@ class ProveResult:
                           f"re-proved in Lean, {self.seconds:.1f} s)",
                 "refuted": "REFUTED: an assertion fails (counterexample below)",
                 "unknown": "UNKNOWN: the model checker found neither an invariant nor a counterexample",
-                "lean-failed": "LEAN FAILED: the checker's invariant did not re-prove (a bug: please report)"
+                "lean-failed": "LEAN FAILED: the checker's invariant did not re-prove (a bug: please report)",
+                "vacuous": f"VACUOUS: {self.vacuity or 'assertions are vacuously satisfied'}"
                 }[self.status]
         return head if self.ok else head + "\n" + self.log[-4000:]
 
 
-def prove(model: Model, workdir=None, timeout: float = 600) -> ProveResult:
+def prove(model: Model, workdir=None, timeout: float = 600, check_vacuity: bool = True) -> ProveResult:
     """Find an invariant for `model`'s assertions and check the certificate with Lean."""
     with tempfile.TemporaryDirectory(prefix="asiclib-inv-") as tmp:
         work = Path(workdir).resolve() if workdir else Path(tmp)
@@ -346,12 +410,41 @@ def prove(model: Model, workdir=None, timeout: float = 600) -> ProveResult:
         ns = f"InvCheck.{model.name}"
         mtext, defs = emit_lean.emit_full(model, ns)
         cert = emit_cert(model, ns, to_lean(model, res.invariant), defs, res.engine)
-        bundle = ["import ASIClib.Invariant"] + [l for l in mtext.splitlines() if not l.startswith("import ")] \
-            + [l for l in cert.splitlines() if not l.startswith("import ")]
-        text = "\n".join(l for l in mtext.splitlines() if l.startswith("import ")) + "\n" + "\n".join(bundle)
+        if model.assumes():
+            expected = (f"∀ (stim : Nat → {ns}.Input), "
+                        f"(∀ n, {ns}.assm ({ns}.machine.stateAt stim {ns}.init n) (stim n) = true) → "
+                        f"∀ (n : Nat), {ns}.prop ({ns}.machine.stateAt stim {ns}.init n) (stim n) = true")
+        else:
+            expected = (f"∀ (stim : Nat → {ns}.Input) (n : Nat), "
+                        f"{ns}.prop ({ns}.machine.stateAt stim {ns}.init n) (stim n) = true")
+        audit_cmd = audit.audit_line(f"{ns}.Inv.always", expected_type=expected)
+        bundle = ["import ASIClib.Invariant", "import ASIClib.Audit"] + \
+            [l for l in mtext.splitlines() if not l.startswith("import ")] + \
+            [l for l in cert.splitlines() if not l.startswith("import ")] + ["", audit_cmd]
+        text = "\n".join(l for l in mtext.splitlines() if l.startswith("import ")) + "\n" + "\n".join(bundle) + "\n"
         src = work / "InvCheck.lean"
         src.write_text(text, encoding="utf-8")
-        r = tools.run([tools.require("lake"), "env", "lean", src], tools.lean_root(), timeout=3600)
-        ok = r.returncode == 0 and "error" not in r.stdout
+        vac_summary = ""
+        if check_vacuity:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                vacuity = pool.submit(audit.check_non_vacuity, model, work, timeout=min(timeout, 60.0))
+                lean = pool.submit(lean_worker.check, src, text, module_name="InvCheck", timeout=3600)
+                vac = vacuity.result()
+                vac_summary = vac.summary
+                if not vac.ok:
+                    return ProveResult("vacuous", res.engine, res.invariant, None, time.monotonic() - t0,
+                                       vac.summary + ("\n" + vac.log if vac.log else ""), vacuity=vac.summary)
+                ok, stdout = lean.result()
+        else:
+            ok, stdout = lean_worker.check(src, text, module_name="InvCheck", timeout=3600)
+        ok = ok and "error" not in stdout
+        axioms: list[str] = []
+        log = stdout + "\n" + res.log
+        if ok:
+            ar = audit.parse_audit(stdout, [f"{ns}.Inv.always"])
+            if not ar.ok:
+                ok = False
+                log = f"{ar.error}\n{log}"
+            axioms = ar.axioms
         return ProveResult("proved" if ok else "lean-failed", res.engine, res.invariant, cert,
-                           time.monotonic() - t0, r.stdout + "\n" + res.log)
+                           time.monotonic() - t0, log, axioms=axioms, vacuity=vac_summary)

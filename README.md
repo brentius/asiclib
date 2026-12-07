@@ -76,8 +76,13 @@ asiclib cuts examples/acc_pair/design.toml              # composed_eq_flat, chec
 # Prove embedded assertions (pono IC3 finds invariant, Lean re-proves it)
 asiclib prove examples/rr_arbiter/design.toml
 
-# Prove RTL equivalent to its gate-level netlist
+# Prove RTL equivalent to its gate-level netlist, or to the exported Lean model
 asiclib netlist examples/uart_tx/design.toml
+asiclib rtl-equiv examples/uart_tx/design.toml
+
+# Check and audit a Tier-2 Lean specification against the current RTL
+asiclib check examples/counter_spec/design.toml
+asiclib spec examples/counter_spec/design.toml
 
 ```
 
@@ -128,6 +133,8 @@ Built and kernel-checked; generic theorems depend only on `propext` and `Quot.so
 
 * **`Refine`** — Optional refinement (`BoundedRefines` and step `Simulation`) allowing a fast reference model to stand in for a slower one.
 
+* **`Audit` / `Export`** — Kernel-level theorem statement & axiom auditing (`#asiclib_audit*`) and DAG-preserving Lean-to-Verilog extraction (`#asiclib_export_rtl`) for `Lean ↔ RTL` equivalence.
+
 * **`Expect` / `Stim`** — Output predicates and stimulus builders (UART frames, Manchester encoding, clocked buses, open-drain lines, golden waveforms).
 
 *(Most of the Lean layer was generalized from the Metronome chip's verification; see `docs/HARVEST.md` for details.)*
@@ -143,6 +150,8 @@ Built and kernel-checked; generic theorems depend only on `propext` and `Quot.so
 * **`prove`** — Proves embedded `assert`s using `pono` (IC3) to discover inductive invariants that Lean then re-proves. Supports `--cuts` to prove each cut once and emit contracts.
 
 * **`netlist`** — Proves RTL equivalent to its gate-level netlist using Liberty `function`/`ff` cell definitions, matching flops to RTL register bits by name or simulated values.
+
+* **`rtl-equiv` / `spec`** — Proves the kernel-checked Lean model equivalent to an independently elaborated RTL circuit (`rtl_equiv`), audits Lean theorem statements, axioms, and assertion non-vacuity (`audit`), and enforces Tier-2 `[spec]` theorems against the freshly built RTL model (`spec`).
 
 ## Using ASIClib in Another Lean Project
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add `ASIClib.Audit` (`#asiclib_audit*`) and `asiclib.audit` to check theorem statements/namespaces, reject `sorryAx` and unapproved axioms, record theorem axioms in `report.json`/`report.md`, and verify assertion non-vacuity (`pono` trace satisfiability and reachable assertion enables) across `prove`, `interfaces`, `reset`, `cuts`, `netlist`, `equiv`, and `spec`.
+- Add `ASIClib.Export` (`#asiclib_export_rtl`) and `asiclib rtl-equiv` (`rtl_equiv` step in `asiclib check`) to export kernel-elaborated Lean definitions back to structural Verilog with `ASIClib.Cells` unfolded and prove formal equivalence against an independently elaborated RTL circuit.
+- Add `[spec]` configuration, `asiclib spec`, and the `spec` check step for first-class Tier-2 formal specifications against freshly compiled RTL models, plus the pure-kernel `examples/counter_spec/` example.
+
 ## 0.1.0
 
 First public preview.

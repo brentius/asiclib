@@ -5,7 +5,7 @@ from subprocess import TimeoutExpired
 
 import pytest
 
-from asiclib import netlist_eq, tools, yosys
+from asiclib import invariant, netlist_eq, rtl_equiv, spec_check, tools, yosys
 from asiclib.cli import main
 from asiclib.netlist import Netlist
 
@@ -49,11 +49,11 @@ def test_check_json_report_and_step_selection(design_file, net, tmp_path, capsys
     steps = report["steps"]
     assert [(s["name"], s["status"]) for s in steps] == [
         ("inventory", "PASS"), ("model", "PASS"), ("difftest", "SKIP"),
-        ("reset", "SKIP"), ("prove", "SKIP"), ("interfaces", "SKIP"),
-        ("cuts", "SKIP"), ("netlist", "SKIP"), ("equiv", "SKIP"),
+        ("rtl_equiv", "SKIP"), ("reset", "SKIP"), ("prove", "SKIP"), ("interfaces", "SKIP"),
+        ("cuts", "SKIP"), ("netlist", "SKIP"), ("equiv", "SKIP"), ("spec", "SKIP"),
     ]
-    assert [steps[i]["summary"] for i in (2, 3, 7)] == [
-        "not selected", "[check] skip", "no [netlist] declared",
+    assert [steps[i]["summary"] for i in (2, 3, 4, 8, 10)] == [
+        "not selected", "not selected", "[check] skip", "no [netlist] declared", "not selected",
     ]
     assert all(isinstance(s["summary"], str) and isinstance(s["log"], str)
                and isinstance(s["seconds"], (int, float)) for s in steps)
@@ -89,7 +89,8 @@ def test_proof_timeout_reports_partial_output(design_file, net, monkeypatch, cap
     assert step["status"] == "ERROR"
     assert "timed out" in step["summary"] and "0.5" in step["summary"]
     assert step["log"].splitlines()[-1] == "Lean proof progress"
-    assert report["steps"][-1]["name"] == "equiv"
+    assert report["steps"][-2]["name"] == "equiv"
+    assert report["steps"][-1]["name"] == "spec"
     out = design_file.parent / ".asiclib" / "report"
     assert report == json.loads((out / "report.json").read_text(encoding="utf-8"))
     assert "Lean proof progress" in (out / "report.md").read_text(encoding="utf-8")
@@ -106,6 +107,12 @@ def test_proof_timeout_reports_partial_output(design_file, net, monkeypatch, cap
     ('[interfaces.banner]\nprotocol = []\n', "protocol must be one of"),
     ('[check]\nequiv = [1]\n', "equiv must be a list of non-empty strings"),
     ('[check]\nskip = ["inventory"]\n', "unknown steps"),
+    ('[spec]\nfile = "t.v"\n', "needs `file` and `theorem`"),
+    ('[spec]\nfile = "missing.lean"\ntheorem = "T.t"\n', "does not exist"),
+    ('[spec]\nfile = "t.v"\ntheorem = "T.t"\nref_machine = "M"\n', "must appear together"),
+    ('[spec]\nfile = "t.v"\ntheorem = "T.t"\npremise = "P"\n', "requires `ref_machine`"),
+    ('[spec]\nfile = "t.v"\ntheorem = "T.t"\nref_machine = "M"\nref_init = "i"\nstatement = "True"\n',
+     "mutually exclusive"),
 ])
 def test_config_errors_exit_two(design_file, net, config, message, capsys):
     with design_file.open("a", encoding="utf-8") as f:
@@ -132,3 +139,49 @@ def test_unwritable_report_location_exits_two(design_file, net, tmp_path, capsys
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "could not write check reports" in captured.err
+
+
+def test_only_rtl_equiv_and_spec_with_axioms_in_report(design_file, net, monkeypatch, tmp_path, capsys):
+    spec_file = tmp_path / "Spec.lean"
+    spec_file.write_text("-- spec placeholder\n", encoding="utf-8")
+    with design_file.open("a", encoding="utf-8") as f:
+        f.write('\n[spec]\nfile = "Spec.lean"\ntheorem = "Spec.ok"\n')
+    monkeypatch.setattr(
+        rtl_equiv, "prove",
+        lambda design, model, work, timeout=600: rtl_equiv.RtlEquivResult(
+            True, "proved", 1, 0, False, False, 0.1, "1 outputs, 0 states"))
+    monkeypatch.setattr(
+        spec_check, "prove",
+        lambda model, design, work, timeout=600: spec_check.SpecResult(
+            True, "Spec.ok", ["Quot.sound", "propext"], False, 0.2, "pure kernel, axioms [Quot.sound, propext]"))
+    out = tmp_path / "reports"
+    assert main(["check", str(design_file), "--only", "rtl_equiv", "--only", "spec",
+                 "--report", str(out), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    by = {s["name"]: s for s in report["steps"]}
+    assert by["rtl_equiv"]["status"] == "PASS"
+    assert "axioms" not in by["rtl_equiv"]
+    assert by["spec"]["status"] == "PASS"
+    assert by["spec"]["axioms"] == ["Quot.sound", "propext"]
+    assert "Proof axioms" in (out / "report.md").read_text(encoding="utf-8")
+
+
+def test_vacuous_prove_fails_check(design_file, monkeypatch, tmp_path, capsys):
+    data = {"modules": {"t": {
+        "ports": {"a": {"direction": "input", "bits": [2]}, "q": {"direction": "output", "bits": [2]}},
+        "cells": {"chk": {"type": "$assert", "connections": {"EN": ["0"], "A": ["0"]}}},
+    }}}
+    netlist = Netlist.from_json(data, top="t", digest="b" * 64)
+    monkeypatch.setattr(yosys, "elaborate", lambda *_: netlist)
+    monkeypatch.setattr(tools, "version", lambda *_: None)
+    monkeypatch.setattr(
+        invariant, "prove",
+        lambda model, work, timeout=600: invariant.ProveResult(
+            "vacuous", "mbic3", None, None, 0.1, "constant-0 enable", vacuity="constant-0 enable"))
+    assert main(["check", str(design_file), "--only", "prove", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False
+    step = next(s for s in report["steps"] if s["name"] == "prove")
+    assert step["status"] == "FAIL"
+    assert step["summary"].startswith("VACUOUS:")

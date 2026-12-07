@@ -39,9 +39,9 @@ asiclib check rtl/design.toml     # 3. run every step that applies; report.md + 
 ```
 
 `check` is the entry point. The individual commands (`inventory`, `gen`,
-`difftest`, `prove`, `cuts`, `netlist`, `equiv`) run one step each, with more
-options, and are what `check` calls. The `reset` step runs only inside `check`
-(`--only reset` selects it).
+`difftest`, `rtl-equiv`, `prove`, `cuts`, `netlist`, `equiv`, `spec`) run one
+step each, with more options, and are what `check` calls. The `reset` step runs
+only inside `check` (`--only reset` selects it).
 
 ### CI command and exit codes
 
@@ -57,7 +57,7 @@ The stable v1 CI entry point is `asiclib check`. It accepts these flags.
 | `--workdir DIR` | Keeps tool files in DIR. The default is `.asiclib` beside the design file. |
 | `--report DIR` | Writes `report.json` and `report.md` into DIR. The default is `report/` under the work directory. |
 | `--json` | Sends the same JSON object as `report.json` to stdout, with no progress lines. Both report files are still written. |
-| `--only STEP` | Repeat to select any of `difftest`, `reset`, `prove`, `interfaces`, `cuts`, `netlist`, or `equiv`. Inventory and model still gate the run. Unselected steps and selected steps excluded by `[check] skip` or missing a prerequisite are marked SKIP when the gates pass. |
+| `--only STEP` | Repeat to select any of `difftest`, `rtl_equiv`, `reset`, `prove`, `interfaces`, `cuts`, `netlist`, `equiv`, or `spec`. Inventory and model still gate the run. Unselected steps and selected steps excluded by `[check] skip` or missing a prerequisite are marked SKIP when the gates pass. |
 
 | Exit | Meaning |
 |---|---|
@@ -77,12 +77,14 @@ SKIP for that step.
 | 1 | `inventory` | always | every cell kind in the elaborated design is modelled | – |
 | 2 | `model` | inventory passed | the model representation for the Lean emitter was constructed | – |
 | 3 | `difftest` | selected and enabled | the model and iverilog agree on every output bit, every cycle, on random stimulus (an RTL `x` bit is a wildcard) | sanity |
-| 4 | `reset` | `[reset]` is declared | with the reset held active in every cycle, every register bit whose next value does not depend on an input or on a non-reset register reaches its constant within `[check] reset_cycles` cycles. One theorem per constant register field, kernel-checked. Registers still free after reset (ordinary datapath) are reported, not failed | 0 |
-| 5 | `prove` | the design has embedded `assert`s | every assertion holds on every cycle from `init`, under every stimulus that meets the top module's `assume`s. Theorem `always`, kernel-checked | 1 |
-| 6 | `interfaces` | `[interfaces]` is declared | every protocol rule the design owns holds on every cycle after reset, assuming the rules its environment owns. Theorem `always` on the monitored design | 1 |
-| 7 | `cuts` | `[cuts]` is declared | the composed model (cut modules as separate Lean models) equals the flat model. Theorem `composed_eq_flat` | 0 |
-| 8 | `netlist` | gate sources and Liberty files are declared | the RTL and gate-level netlist produce the same outputs under every stimulus from corresponding states, subject to any initial RTL state invariant in `rtl_eq_netlist_from`. If the modelled power-on states correspond, `rtl_eq_netlist` starts from those states. | 0 |
-| 9 | `equiv` | `[check] equiv` lists designs | each listed revision or view has the same outputs as this one, under every stimulus. Theorem `a_eq_b` | 0 |
+| 4 | `rtl_equiv` | always (unless outside step-miter scope) | the kernel-elaborated Lean definitions (`next`, `out`, `init`, `prop`, `assm`) are formally equivalent by SAT miter to an independently elaborated RTL model without `ir.py` or `emit_lean.py` | 0 |
+| 5 | `reset` | `[reset]` is declared | with the reset held active in every cycle, every register bit whose next value does not depend on an input or on a non-reset register reaches its constant within `[check] reset_cycles` cycles. One theorem per constant register field, kernel-checked and audited. Registers still free after reset (ordinary datapath) are reported, not failed | 0 |
+| 6 | `prove` | the design has embedded `assert`s | every assertion holds on every cycle from `init`, under every stimulus that meets the top module's `assume`s, with non-vacuity verified (satisfiable assumptions and reachable enable) and theorem `always` audited | 1 |
+| 7 | `interfaces` | `[interfaces]` is declared | every protocol rule the design owns holds on every cycle after reset, assuming the rules its environment owns, non-vacuously and audited | 1 |
+| 8 | `cuts` | `[cuts]` is declared | the composed model (cut modules as separate Lean models) equals the flat model. Theorems `composed_eq_flat` / `flat_eq_composed` audited | 0 |
+| 9 | `netlist` | gate sources and Liberty files are declared | the RTL and gate-level netlist produce the same outputs under every stimulus from corresponding states, subject to any initial RTL state invariant in `rtl_eq_netlist_from`, audited | 0 |
+| 10 | `equiv` | `[check] equiv` lists designs | each listed revision or view has the same outputs as this one, under every stimulus. Theorem `a_eq_b` audited | 0 |
+| 11 | `spec` | `[spec]` is declared | the user's Lean theorem compiles against the freshly generated RTL model, matches its declared `BoundedRefines`/statement/namespace target, and passes `ASIClib.Audit` (with `allow_compiled = false` rejecting `bv_decide`/`native_decide`) | 2 |
 
 **PASS** means the named check met the condition above. **FAIL** means the
 inventory rejected a construct, a comparison found a disagreement, or a
@@ -152,13 +154,21 @@ valid = "m_valid"
 ready = "m_ready"
 data = ["m_data", "m_last"]
 
+[spec]                          # Tier-2 formal specification in Lean
+file = "spec/CounterSpec.lean"
+theorem = "CounterSpec.rtl_eq_spec"
+ref_machine = "CounterSpec.specMachine"
+ref_init = "CounterSpec.specInit"
+premise = "ASIClib.noPrem"       # optional (only with ref_machine/ref_init)
+allow_compiled = false           # optional (default true; false forbids bv_decide/native_decide)
+
 [check]                         # options for `asiclib check`
 cycles = 500                    # positive integer random difftest length
 reset_cycles = 2                # non-negative integer, initial forced reset cycles
                                 # and proof bound (the reset proof uses at least one cycle)
 seed = 1                        # integer seed for difftest
 timeout = 600                   # finite positive seconds per model-checker engine
-skip = []                       # any of: difftest, reset, prove, interfaces, cuts, netlist, equiv
+skip = []                       # any of: difftest, rtl_equiv, reset, prove, interfaces, cuts, netlist, equiv, spec
 equiv = ["../rev_a/design.toml"]   # revisions or views to prove equal to this one
 ```
 
@@ -284,22 +294,28 @@ A PASS is only as good as:
    Yosys-synthesised chip come from it. ASIClib rejects the unwritten memory
    lanes that dropped array writes can leave behind. Differential simulation
    compares the elaborated model with iverilog on the stimulus it runs.
-2. **`ASIClib.Cells`**, the meaning of each Yosys cell, differentially tested
-   against iverilog.
-3. **The emitter**, covered by the difftest.
-4. **The Lean kernel and, for compiled checks, the Lean compiler.**
+2. **`ASIClib.Cells` and the emitter**, covered by the difftest — and for designs
+   within the `rtl_equiv` step-miter scope, formally eliminated by exporting the
+   kernel-elaborated Lean definitions (`ASIClib.Export`) with `ASIClib.Cells`
+   unfolded via proved lemmas and proving equivalence against an independent
+   raw-RTL Yosys elaboration.
+3. **The Lean kernel and, for compiled checks, the Lean compiler.**
    `bv_decide` checks SAT certificates by compiled evaluation and can add
    generated axioms to the resulting theorem. `native_decide` uses compiled
-   evaluation for scenario checks. Use Lean's `#print axioms` on a theorem
-   to inspect its dependencies.
-5. **The gate-level inputs**, including Yosys's interpretation of the supplied
+   evaluation for scenario checks. Every Lean proof step is checked by
+   `ASIClib.Audit` (confirming the exact statement, rejecting `sorryAx` and
+   unapproved axioms, and reporting all axioms in `report.json`), and `[spec]`
+   supports `allow_compiled = false` to restrict proofs to kernel-only axioms.
+4. **The gate-level inputs**, including Yosys's interpretation of the supplied
    Liberty cell models and the configured clock-gate and blackbox boundaries.
    These inputs determine the model a netlist proof checks.
 
-The model checker (pono), the SAT solver behind `bv_decide`, the flop
+The model checker (`pono`), the SAT solver behind `bv_decide`, the flop
 matching and the value traces are *untrusted* parts of proof search. Lean
 checks the resulting obligations against the generated model before a proof
-step can pass.
+step can pass, and `prove`/`interfaces` additionally run `pono` non-vacuity
+checks (assumptions must admit a trace and at least one assertion enable must
+be reachable).
 
 ## 6. The report
 
@@ -331,6 +347,8 @@ Liberty files, gate netlists, and comparison revisions.
 `ok` is a boolean matching exit 0 versus 1. `tools` has the keys `yosys`,
 `iverilog`, `lake`, and `pono`. A version is a string or `null` when
 unavailable. Each element of the `steps` array has string fields `name`,
-`status`, `summary`, and `log`, and a non-negative number `seconds`. The JSON
+`status`, `summary`, and `log`, and a non-negative number `seconds`. Audited
+Lean proof steps also include an `axioms` list of strings recording every
+kernel/compiled axiom depended on by the checked theorem(s). The JSON
 log retains up to the last 20,000 characters. `report.md` is a human-readable
-table with excerpts from FAIL and ERROR logs.
+table with proof axioms and excerpts from FAIL and ERROR logs.

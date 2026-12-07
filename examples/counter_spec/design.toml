@@ -1,0 +1,19 @@
+[design]
+name = "counter"
+top = "counter"
+sources = ["rtl/counter.v"]
+
+[clock]
+port = "clk"
+
+[reset]
+port = "rst_n"
+active_low = true
+
+[spec]
+file = "spec/CounterSpec.lean"
+theorem = "CounterSpec.rtl_eq_spec"
+ref_machine = "CounterSpec.specMachine"
+ref_init = "CounterSpec.specInit"
+premise = "ASIClib.noPrem"
+allow_compiled = false

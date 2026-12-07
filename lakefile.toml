@@ -1,11 +1,18 @@
 name = "asiclib"
 version = "0.1.0"
-defaultTargets = ["ASIClib", "ASIClibTest"]
+defaultTargets = ["ASIClib", "asiclib-worker", "ASIClibTest"]
 moreLeanArgs = ["-DwarningAsError=true"]
 
 [[lean_lib]]
 name = "ASIClib"
 srcDir = "lean"
+precompileModules = true
+
+[[lean_exe]]
+name = "asiclib-worker"
+srcDir = "lean"
+root = "ASIClib.Worker"
+supportInterpreter = true
 
 # Smoke tests and examples; instance checks use `native_decide`.
 [[lean_lib]]

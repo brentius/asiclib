@@ -181,6 +181,7 @@ class Model:
 
     def __post_init__(self):
         self._index = {n.name: n for n in self.nodes}
+        self._pos = {n.name: i for i, n in enumerate(self.nodes)}
 
     def cone(self, roots: list) -> list[Node]:
         """The nodes `roots` (buses or node names) depend on, in dependency order."""
@@ -196,7 +197,16 @@ class Model:
                 continue
             need.add(name)
             stack += self._index[name].refs()
-        return [n for n in self.nodes if n.name in need]
+        nodes = self.nodes
+        if len(need) * 8 < len(nodes):
+            # a small cone: sort its positions rather than scan every node
+            pos = getattr(self, "_pos", None)
+            if pos is not None and len(pos) == len(nodes):
+                at = [pos.get(name, -1) for name in need]
+                # (a stale index, from `nodes` changed in place, falls back to the scan)
+                if all(0 <= i < len(nodes) and nodes[i].name == name for i, name in zip(at, need)):
+                    return [nodes[i] for i in sorted(at)]
+        return [n for n in nodes if n.name in need]
 
     def moore(self) -> bool:
         """No output depends combinationally on an input."""
@@ -311,6 +321,7 @@ class _Builder:
         self.names.used |= {"s", "i"}
         self.driver: dict[int, tuple[Ref, int]] = {}
         self.alias: dict[int, Bit] = {}
+        self._resolved: dict[int, tuple[Ref, int] | str] = {}  # alias bit -> its resolution
         self.nodes: dict[str, Node] = {}
         self.pending: list[tuple[str, Cell]] = []  # combinational nodes to fill
         self.inputs: list[Signal] = []
@@ -337,12 +348,41 @@ class _Builder:
     def resolve(self, bit: Bit, seen=()) -> tuple[Ref, int] | str:
         if isinstance(bit, str):
             return bit
-        if bit in self.driver:
-            return self.driver[bit]
-        if bit in self.alias:
-            if bit in seen:
+        driver, alias = self.driver, self.alias
+        if bit in driver:
+            return driver[bit]
+        if bit not in alias:
+            return self._undriven(bit)
+        # Follow `$concat`/`$slice` aliases iteratively, caching every alias bit
+        # on the path once it reaches a driver or a constant (path compression).
+        # A driver or alias is never replaced, so a cached result stays right. An
+        # undriven end is not cached: each read records its x-choice, as before.
+        cache = self._resolved
+        path: list[int] = []
+        visited = set(seen)
+        while True:
+            hit = cache.get(bit)
+            if hit is not None:
+                result = hit
+                break
+            if bit in visited:
                 raise ASIClibError(f"combinational loop through $concat/$slice at net bit {bit}")
-            return self.resolve(self.alias[bit], seen + (bit,))
+            visited.add(bit)
+            path.append(bit)
+            bit = alias[bit]
+            if isinstance(bit, str):
+                result = bit
+                break
+            if bit in driver:
+                result = driver[bit]
+                break
+            if bit not in alias:
+                return self._undriven(bit)
+        for b in path:
+            cache[b] = result
+        return result
+
+    def _undriven(self, bit: int) -> str:
         # an undriven net is `x` in Yosys (e.g. the leftover bits of a flip-flop that
         # `memory_dff` merged into a read port): an x-choice, recorded like the others
         self.xsites.append(f"net bit {bit} ({self.netname(bit)}) is undriven: taken as 0")
@@ -636,37 +676,28 @@ class _Builder:
             self.pending.append((name, c))
 
         # the clocks are not data
+        clock_bits = self.clock_bits
         for c in mod.cells.values():
             if c.type in self.cuts:
                 sub = self.cuts[c.type]
                 clock_ports = set(sub.clocks or ([sub.clock] if sub.clock else []))
                 for port, bits in c.connections.items():
-                    if self.clock_bits & set(bits) and port not in clock_ports \
-                            and c.port_directions.get(port) == "input":
+                    if any(b in clock_bits for b in bits) and port not in clock_ports                             and c.port_directions.get(port) == "input":
                         raise Unsupported(f"a clock is used as data by instance {c.name} port {port}")
                 continue
             if not c.internal:
                 continue  # blackbox and clock gate pins: handled above
             for port, bits in c.connections.items():
-                if self.clock_bits & set(bits) and not (
+                if any(b in clock_bits for b in bits) and not (
                         port == "CLK" or (c.type == "$mem_v2" and port in ("WR_CLK", "RD_CLK"))
                         or (c.type in CHECKS and port == "TRG")):
                     if c.port_directions.get(port, "input") == "input":
                         raise Unsupported(f"a clock is used as data by {_where(c)} port {port}")
         for p in mod.ports.values():
-            if p.direction == "output" and self.clock_bits & set(p.bits):
+            if p.direction == "output" and any(b in clock_bits for b in p.bits):
                 raise Unsupported(f"a clock drives output {p.name}")
-        for gbit, (_, _, gname) in self.gates.items():
-            for p in mod.ports.values():
-                if p.direction == "output" and gbit in p.bits:
-                    raise Unsupported(f"the gated clock of {gname} drives output {p.name}")
-            for c in mod.cells.values():
-                for port, bits in c.connections.items():
-                    if gbit in bits and not ((c.type in ("$dff", "$adff") and port == "CLK")
-                                             or (c.type in ("$dlatch", "$adlatch") and port == "EN")) \
-                            and c.port_directions.get(port, "input") == "input":
-                        raise Unsupported(f"the gated clock of {gname} is used by {_where(c)} port {port} "
-                                          f"(only flip-flop clocks are modelled)")
+        if self.gates:
+            self.check_gated_clock_uses()
 
         for name, c in self.pending:
             self.comb(name, c)
@@ -702,6 +733,34 @@ class _Builder:
                 refs[bit] = (r[0].space, r[0].name, r[1])
         model.bit_refs = refs
         return model
+
+    def check_gated_clock_uses(self) -> None:
+        """A gated clock may only clock flip-flops and latches. One pass over the
+        ports and cells; with several violations, the one reported is the first
+        in (gate, ports then cells) order, as a per-gate scan would find it."""
+        order = {gbit: k for k, gbit in enumerate(self.gates)}
+        first = None  # (sort key, message)
+        for pk, p in enumerate(self.mod.ports.values()):
+            if p.direction != "output":
+                continue
+            for b in p.bits:
+                k = order.get(b)
+                if k is not None and (first is None or (k, 0, pk) < first[0]):
+                    first = ((k, 0, pk), f"the gated clock of {self.gates[b][2]} drives output {p.name}")
+        for ck, c in enumerate(self.mod.cells.values()):
+            for qk, (port, bits) in enumerate(c.connections.items()):
+                if ((c.type in ("$dff", "$adff") and port == "CLK")
+                        or (c.type in ("$dlatch", "$adlatch") and port == "EN")
+                        or c.port_directions.get(port, "input") != "input"):
+                    continue
+                for b in bits:
+                    k = order.get(b)
+                    if k is not None and (first is None or (k, 1, ck, qk) < first[0]):
+                        first = ((k, 1, ck, qk),
+                                 f"the gated clock of {self.gates[b][2]} is used by {_where(c)} port {port} "
+                                 f"(only flip-flop clocks are modelled)")
+        if first is not None:
+            raise Unsupported(first[1])
 
     # -- embedded checks ----------------------------------------------------------
 

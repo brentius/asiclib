@@ -117,10 +117,19 @@ theorem Machine.stateAt_map {SC SA I O : Type} {stepC : SC → I → SC} {outC :
     show f (stepC _ _) = stepA _ _
     rw [hstep, Machine.stateAt_map f hstep stim c0 n]
 
+/-- The left conjunct of an invariant `a && b` (a filtered invariant hypothesis
+keeps only the conjuncts a goal needs). -/
+theorem bool_and_left {a b : Bool} (h : (a && b) = true) : a = true :=
+  (Bool.and_eq_true a b).mp h |>.1
+
+/-- The right conjunct of an invariant `a && b`. -/
+theorem bool_and_right {a b : Bool} (h : (a && b) = true) : b = true :=
+  (Bool.and_eq_true a b).mp h |>.2
+
 end ASIClib
 
 /-- Close an invariant obligation after `model_reduce`. An invariant relates
 values through the logic, so `$pmux` is unrolled too (one `if` per select bit;
 `Nat.fold` over a literal width), where an equivalence proof keeps it an atom. -/
 macro "inv_decide" : tactic =>
-  `(tactic| ((try cells_simp); (try simp only [ASIClib.Cells.pmux, Nat.fold_succ, Nat.fold_zero, cells_bv, Nat.reduceLeDiff]); bv_decide))
+  `(tactic| ((try cells_simp); (try simp only [ASIClib.Cells.pmux, Nat.fold_succ, Nat.fold_zero, cells_bv, Nat.reduceLeDiff]); first | cone_norm_close | bv_decide))

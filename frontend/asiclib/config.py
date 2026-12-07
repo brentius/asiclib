@@ -40,12 +40,20 @@ valid = "o_valid"
 ready = "o_ready"
 data = ["o_data"]
 
+[spec]                          # Tier-2 formal specification in Lean
+file = "spec/CounterSpec.lean"
+theorem = "CounterSpec.rtl_eq_spec"
+ref_machine = "CounterSpec.specMachine"
+ref_init = "CounterSpec.specInit"
+premise = "ASIClib.noPrem"
+allow_compiled = true
+
 [check]                         # what `asiclib check` runs (all optional)
 cycles = 500                    # random difftest length
 reset_cycles = 2                # cycles the reset is held at the start of the difftest,
                                 # and the bound for the `reset` step
 timeout = 600                   # seconds per model-checker engine
-skip = []                       # steps to leave out: difftest, reset, prove, interfaces, cuts, netlist
+skip = []                       # steps to leave out: difftest, rtl_equiv, reset, prove, interfaces, cuts, netlist, equiv, spec
 equiv = []                      # other design.toml files (revisions, views) to prove equal
 ```
 """
@@ -59,6 +67,19 @@ import tomllib
 
 from asiclib import protocols
 from asiclib.errors import ASIClibError
+
+
+@dataclass
+class SpecConfig:
+    file: Path
+    theorem: str
+    ref_machine: str | None = None
+    ref_init: str | None = None
+    premise: str = "ASIClib.noPrem"
+    statement: str | None = None
+    model_module: str | None = None
+    namespace: str | None = None
+    allow_compiled: bool = True
 
 
 @dataclass
@@ -85,6 +106,7 @@ class Design:
     check: dict = field(default_factory=dict)               # [check] options
     wrapped: str | None = None    # the top is a generated monitor around this instance of the design
     netlist_stimulus: Path | None = None
+    spec: SpecConfig | None = None
 
 
 _TABLE_FIELDS = {
@@ -94,6 +116,9 @@ _TABLE_FIELDS = {
     "cuts": {"modules": list},
     "blackboxes": {"modules": list},
     "netlist": {"sources": list, "liberty": list, "top": str, "stimulus": str},
+    "spec": {"file": str, "theorem": str, "ref_machine": str, "ref_init": str,
+             "premise": str, "statement": str, "model_module": str, "namespace": str,
+             "allow_compiled": bool},
 }
 
 
@@ -140,7 +165,7 @@ def load(path: str | Path) -> Design:
     design = data.get("design")
     if not isinstance(design, dict) or "top" not in design or "sources" not in design:
         raise ASIClibError(f"{path}: [design] needs `top` and `sources`")
-    known = {"design", "clock", "reset", "cuts", "blackboxes", "netlist", "clock_gates", "interfaces", "check"}
+    known = {"design", "clock", "reset", "cuts", "blackboxes", "netlist", "clock_gates", "interfaces", "check", "spec"}
     unknown = set(data) - known
     if unknown:
         raise ASIClibError(f"{path}: unknown sections {sorted(unknown)}")
@@ -157,6 +182,7 @@ def load(path: str | Path) -> Design:
     if netlist and not (netlist.get("sources") and netlist.get("liberty")):
         raise ASIClibError(f"{path}: [netlist] needs both sources and liberty")
     stimulus = netlist.get("stimulus")
+    spec = _spec(path, root, data["spec"]) if "spec" in data else None
     return Design(
         name=design.get("name", design["top"]),
         top=design["top"],
@@ -179,12 +205,40 @@ def load(path: str | Path) -> Design:
         clock_gates=_clock_gates(path, data.get("clock_gates", {})),
         interfaces=protocols.parse(path, data.get("interfaces", {})),
         check=_check(path, root, data.get("check", {})),
+        spec=spec,
+    )
+
+
+def _spec(path: Path, root: Path, raw: dict) -> SpecConfig:
+    if "file" not in raw or "theorem" not in raw:
+        raise ASIClibError(f"{path}: [spec] needs `file` and `theorem`")
+    spec_file = root / raw["file"]
+    if not spec_file.is_file():
+        raise ASIClibError(f"{path}: [spec] file {spec_file} does not exist")
+    has_ref_m = "ref_machine" in raw
+    has_ref_i = "ref_init" in raw
+    if has_ref_m != has_ref_i:
+        raise ASIClibError(f"{path}: [spec] `ref_machine` and `ref_init` must appear together")
+    if "premise" in raw and not has_ref_m:
+        raise ASIClibError(f"{path}: [spec] `premise` requires `ref_machine` and `ref_init`")
+    if "statement" in raw and has_ref_m:
+        raise ASIClibError(f"{path}: [spec] `statement` and `ref_machine` are mutually exclusive")
+    return SpecConfig(
+        file=spec_file,
+        theorem=raw["theorem"],
+        ref_machine=raw.get("ref_machine"),
+        ref_init=raw.get("ref_init"),
+        premise=raw.get("premise", "ASIClib.noPrem"),
+        statement=raw.get("statement"),
+        model_module=raw.get("model_module"),
+        namespace=raw.get("namespace"),
+        allow_compiled=raw.get("allow_compiled", True),
     )
 
 
 CHECK_KEYS = {"cycles": int, "reset_cycles": int, "timeout": (int, float), "skip": list, "equiv": list,
               "seed": int}
-STEPS = ("difftest", "reset", "prove", "interfaces", "cuts", "netlist", "equiv")
+STEPS = ("difftest", "rtl_equiv", "reset", "prove", "interfaces", "cuts", "netlist", "equiv", "spec")
 
 
 def _check(path: Path, root: Path, raw: dict) -> dict:

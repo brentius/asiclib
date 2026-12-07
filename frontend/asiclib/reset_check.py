@@ -22,8 +22,7 @@ in Lean.
    states, per constant register field, that a `k`-step run with the reset held
    in every input ends with that field at the constant. Each theorem is closed
    by `model_reduce` on the model's cone and the existing `cone_eq` tactic
-   (`rfl` or `cells_simp` + `bv_decide`), and the file is checked with
-   `lake env lean`.
+   (`rfl` or `cells_simp` + `bv_decide`), and the file is checked by Lean.
 3. **Result**: a PASS reports how many register bits reset to constants and
    names registers that do not. A datapath without a reset is normal, not a
    failure; only a Lean proof that does not check makes the step FAIL.
@@ -31,12 +30,13 @@ in Lean.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import tempfile
 import time
 
-from asiclib import emit_lean, tools
+from asiclib import audit, emit_lean, lean_worker
+from asiclib.cuts import add_audit
 from asiclib.config import Design
 from asiclib.errors import ASIClibError
 from asiclib.ir import Bus, Model, Node, Piece, Ref, Signal, StateVar
@@ -282,8 +282,8 @@ def analyse(model: Model, reset: Signal, active_low: bool, cycles: int = 2) -> A
             if nxt[v.name] is not None:
                 first.setdefault(v.name, cycle)
         state = nxt
-    names = emit_lean.state_names(model)
-    constants = [Constant(v, emit_lean.field_path(names, v.name, str), state[v.name], first[v.name])
+    paths = emit_lean.field_paths(emit_lean.state_names(model), str)
+    constants = [Constant(v, paths[v.name], state[v.name], first[v.name])
                  for v in model.states if state[v.name] is not None]
     return Analysis(constants, [v for v in model.states if state[v.name] is None],
                     sum(v.width for v in model.states), sum(c.var.width for c in constants), cycles)
@@ -325,33 +325,43 @@ def emit_proof(model: Model, analysis: Analysis, reset_field: str, active: int,
                   "  | 0 => s",
                   "  | n + 1 => next (run s i n) (i n)",
                   ""]
-    for c in analysis.constants:
-        name = _theorem_name(c.path)
-        value = f"({c.value}#{c.var.width})"
-        doc = f"/-- `{c.var.name}` is `{c.value}` after {k} cycle{'s' if k != 1 else ''} under reset. -/"
-        if k == 1:
-            reset_eq = f"(i.{reset_field} = ({active}#1))"
-            lines += [doc,
-                      f"theorem {name} (s : State) (i : Input) (h : {reset_eq}) :",
-                      f"    (next s i).{c.path} = {value} := by",
-                      f"  model_reduce [{unfold}]",
-                      "  simp only [h]",
-                      "  cone_eq",
-                      ""]
-        else:
-            reset_eq = f"((i n).{reset_field} = ({active}#1))"
-            lines += [doc,
-                      f"theorem {name} (s : State) (i : Nat → Input)",
-                      f"    (h : ∀ n, n < {k} → {reset_eq}) :",
-                      f"    (run s i {k}).{c.path} = {value} := by"]
-            for cycle in range(k):
-                lines.append(f"  have h{cycle} : (i {cycle}).{reset_field} = ({active}#1) := "
-                             f"h {cycle} (by decide)")
-            lines += ["  simp only [run]",
-                      f"  model_reduce [{unfold}]",
-                      "  simp only [" + ", ".join(f"h{c}" for c in range(k)) + "]",
-                      "  cone_eq",
-                      ""]
+    if k == 1:
+        binders = f"(s : State) (i : Input) (h : (i.{reset_field} = ({active}#1)))"
+        state = "next s i"
+        reductions = [f"  model_reduce [{unfold}]", "  simp only [h]"]
+    else:
+        binders = (f"(s : State) (i : Nat → Input)\n"
+                   f"    (h : ∀ n, n < {k} → ((i n).{reset_field} = ({active}#1)))")
+        state = f"run s i {k}"
+        reductions = [f"  have h{cycle} : (i {cycle}).{reset_field} = ({active}#1) := "
+                      f"h {cycle} (by decide)" for cycle in range(k)]
+        reductions += ["  simp only [run]", f"  model_reduce [{unfold}]",
+                       "  simp only [" + ", ".join(f"h{c}" for c in range(k)) + "]"]
+
+    def equality(c: Constant) -> str:
+        return f"({state}).{c.path} = ({c.value}#{c.var.width})"
+
+    size = 64
+    grouped = len(analysis.constants) > size
+    for start in range(0, len(analysis.constants), size):
+        chunk = analysis.constants[start:start + size]
+        group = f"reset_group{start // size}"
+        if grouped:
+            conjunction = " ∧\n    ".join(map(equality, chunk))
+            lines += [f"private theorem {group} {binders} :", f"    {conjunction} := by", *reductions]
+            if len(chunk) > 1:
+                lines += ["  refine ⟨" + ", ".join("?_" for _ in chunk) + "⟩", "  all_goals cone_eq", ""]
+            else:
+                lines += ["  cone_eq", ""]
+        for index, c in enumerate(chunk):
+            name = _theorem_name(c.path)
+            lines += [f"/-- `{c.var.name}` is `{c.value}` after {k} cycle{'s' if k != 1 else ''} under reset. -/",
+                      f"theorem {name} {binders} :"]
+            if grouped:
+                projection = ".2" * index + (".1" if index < len(chunk) - 1 else "")
+                lines += [f"    {equality(c)} := ({group} s i h){projection}", ""]
+            else:
+                lines += [f"    {equality(c)} := by", *reductions, "  cone_eq", ""]
     lines += [f"end {ns}.Reset", ""]
     return "\n".join(lines)
 
@@ -377,6 +387,7 @@ class ResetResult:
     seconds: float
     log: str
     lean_text: str | None = None
+    axioms: list[str] = field(default_factory=list)
 
     @property
     def cycles(self) -> int:
@@ -427,18 +438,38 @@ def prove(model: Model, design: Design, workdir=None, cycles: int = 2,
         return ResetResult(True, analysis, time.monotonic() - t0,
                            "no register is constant under reset; nothing to prove")
     ns = f"ResetCheck.{model.name}"
+    reset_field = emit_lean.field_path([s.name for s in model.inputs], reset.name, str)
+    active = 0 if design.reset_active_low else 1
     model_text, defs = emit_lean.emit_full(model, ns)
-    proof_text = emit_proof(model, analysis, emit_lean.field_path(
-        [s.name for s in model.inputs], reset.name, str),
-        0 if design.reset_active_low else 1, defs, ns)
-    text = _bundle(model_text, proof_text)
+    proof_text = emit_proof(model, analysis, reset_field, active, defs, ns)
+    k = analysis.cycles
+    audit_lines, expected_thms = [], []
+    for c in analysis.constants:
+        thm = f"{ns}.Reset.{_theorem_name(c.path)}"
+        value = f"({c.value}#{c.var.width})"
+        if k == 1:
+            expected = (f"∀ (s : {ns}.State) (i : {ns}.Input), "
+                        f"i.{reset_field} = ({active}#1) → ({ns}.next s i).{c.path} = {value}")
+        else:
+            expected = (f"∀ (s : {ns}.State) (i : Nat → {ns}.Input), "
+                        f"(∀ n, n < {k} → (i n).{reset_field} = ({active}#1)) → "
+                        f"({ns}.Reset.run s i {k}).{c.path} = {value}")
+        audit_lines.append(audit.audit_line(thm, expected_type=expected))
+        expected_thms.append(thm)
+    text = add_audit(_bundle(model_text, proof_text), audit_lines)
     with tempfile.TemporaryDirectory(prefix="asiclib-reset-") as tmp:
         work = Path(workdir).resolve() if workdir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
         src = work / "ResetCheck.lean"
         src.write_text(text, encoding="utf-8")
-        result = tools.run([tools.require("lake"), "env", "lean", src], tools.lean_root(),
-                           timeout=timeout)
+        ok, log = lean_worker.check(src, text, module_name="ResetCheck", timeout=timeout)
     dt = time.monotonic() - t0
-    ok = result.returncode == 0 and "error" not in result.stdout
-    return ResetResult(ok, analysis, dt, result.stdout, text)
+    ok = ok and "error" not in log
+    axioms: list[str] = []
+    if ok and expected_thms:
+        ar = audit.parse_audit(log, expected_thms)
+        if not ar.ok:
+            ok = False
+            log = f"{ar.error}\n{log}"
+        axioms = ar.axioms
+    return ResetResult(ok, analysis, dt, log, text, axioms=axioms)

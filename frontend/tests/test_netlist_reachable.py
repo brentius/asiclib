@@ -27,7 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from asiclib import config, difftest, netlist_eq, tools
+from asiclib import config, difftest, netlist_eq, smt_cec, tools
 
 REPO = Path(__file__).resolve().parents[2]
 LIB = REPO / "examples" / "lib" / "demo.lib"
@@ -353,11 +353,7 @@ def test_walking_zero_different_netlist_fails(tmp_path):
     assert "FAILED" in result.render()
 
 
-@needs_tools
-def test_counterexample_guided_candidates(tmp_path, monkeypatch):
-    """With every proactive value set suppressed, the search proves the map's
-    per-group step lemmas in small files, reads `s.st = 7#3` from bv_decide's
-    counterexample, and adds `st ∈ {0,1,2,3,4}` — which then proves the run."""
+def _equalities_only(monkeypatch):
     original = netlist_eq.invariant_candidates
 
     def equalities_only(rtl, matches, tra, values=None):
@@ -365,6 +361,34 @@ def test_counterexample_guided_candidates(tmp_path, monkeypatch):
 
     monkeypatch.setattr(netlist_eq, "invariant_candidates", equalities_only)
     monkeypatch.setattr(netlist_eq, "PROBE_EMPTY", True)
+
+
+@needs_tools
+def test_counterexample_guided_candidates(tmp_path, monkeypatch):
+    """With every proactive value set suppressed, the search checks the map's
+    step and output obligations (on the SMT solver when one is installed),
+    reads `st = 7` from the counterexample, and adds `st ∈ {0,1,2,3,4}`, which
+    then proves the run."""
+    _equalities_only(monkeypatch)
+    design = _design(tmp_path, "fsm3", FSM_RTL, FSM_GL_VALUE)
+    _, result = netlist_eq.prove(design, tmp_path / "w")
+    assert result.ok, result.render()
+    assert "counterexample-guided" in result.notes
+    text = (tmp_path / "w" / "GlCheck.lean").read_text(encoding="utf-8")
+    assert "st == 0#3" in text and "st == 4#3" in text
+    assert "inv_proj_0" in text and "inv_step_0" in text
+    assert "sorryAx" not in result.axioms
+    solver = smt_cec.find_smt_solver()
+    if netlist_eq.EXTERNAL_SMT and solver is not None:
+        assert f"({solver[0]})" in result.notes
+
+
+@needs_tools
+def test_counterexample_guided_lean_fallback(tmp_path, monkeypatch):
+    """The same search with the external solver off: the obligations are proved
+    in small Lean files against a shared, precompiled probe model."""
+    _equalities_only(monkeypatch)
+    monkeypatch.setattr(netlist_eq, "EXTERNAL_SMT", False)
     design = _design(tmp_path, "fsm3", FSM_RTL, FSM_GL_VALUE)
     _, result = netlist_eq.prove(design, tmp_path / "w")
     assert result.ok, result.render()
@@ -404,7 +428,8 @@ def test_output_equivalence_guides_invariant_search(tmp_path):
     design = _design(tmp_path, "wide", rtl, gate)
     _, result = netlist_eq.prove(design, tmp_path / "w")
     assert result.ok, result.render()
-    assert "Probe0_outputs.lean: FAILED" in result.notes
+    # the output obligation failed first (on the solver, or in a Lean probe file)
+    assert "out.q" in result.notes or "Probe0_outputs.lean: FAILED" in result.notes
     text = (tmp_path / "w" / "GlCheck.lean").read_text(encoding="utf-8")
     assert "theorem rtl_eq_netlist :" in text
     invariant = text.split("def inv (s :", 1)[1].split("theorem inv_init", 1)[0]

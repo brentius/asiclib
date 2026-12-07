@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ASIClean Logo</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #FFFFFF; }
+    #stage { width: 100%; max-width: 1600px; margin: 0 auto; }
+    #poster { display: block; width: 100%; height: auto; }
+
+    /* Export controls: hidden unless ?ui=1 or the "c" key is pressed */
+    #controls {
+      position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+      display: none; gap: 8px; padding: 8px 10px; border-radius: 8px;
+      background: #111; z-index: 10;
+      font: 12px "Cascadia Mono", Consolas, monospace;
+    }
+    #controls.visible { display: flex; }
+    #controls button {
+      font: inherit; color: #fff; background: transparent; cursor: pointer;
+      border: 1px solid rgba(255,255,255,0.25); border-radius: 5px; padding: 6px 10px;
+    }
+    #controls button:hover { background: rgba(255,255,255,0.12); }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <svg id="poster" viewBox="0 0 1600 900" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ASIClean logo"></svg>
+  </div>
+
+  <div id="controls">
+    <button id="savePng">Save PNG 1600×900 (2x)</button>
+    <button id="saveSvg">Save logo SVG</button>
+  </div>
+
+  <script>
+    const NS = "http://www.w3.org/2000/svg";
+    const SERIF = '"Times New Roman", Times, "Liberation Serif", serif';
+    const INK = "#0A0A0A";
+    const W = 1600, H = 900;
+
+    // ---- Logo proportions (all relative to S, the ∀SIC font size) ----
+    const S = 316;                 // ∀SIC font size
+    const LEAN = 0.56 * S;         // italic "lean" font size
+    const GAP_FORALL = 0.012 * S;  // ink gap between ∀ and S
+    const GAP_ROWS = 0.17 * S;     // baseline of ∀SIC to top of the "l" in lean
+    const GAP_WAVE = 0.10 * S;     // clock wave to "lean"
+    const PAD = 0.21 * S;          // frame padding around the ink
+    const FRAME = 0.036 * S;       // frame rule
+    const WAVE = 0.022 * S;        // clock stroke
+
+    const svg = document.getElementById("poster");
+    const measureCtx = document.createElement("canvas").getContext("2d");
+
+    function el(tag, attrs, parent) {
+      const n = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, typeof v === "number" ? +v.toFixed(2) : v);
+      if (parent) parent.appendChild(n);
+      return n;
+    }
+
+    // Tight ink bounds of a string, relative to its (x=0, baseline=0) origin.
+    function ink(text, size, italic = false) {
+      measureCtx.font = `${italic ? "italic " : ""}400 ${size}px ${SERIF}`;
+      const m = measureCtx.measureText(text);
+      return {
+        left: -m.actualBoundingBoxLeft,
+        right: m.actualBoundingBoxRight,
+        top: -m.actualBoundingBoxAscent,
+        bottom: m.actualBoundingBoxDescent,
+      };
+    }
+
+    function text(parent, str, x, y, size, italic = false) {
+      const t = el("text", {
+        x, y, fill: INK, "font-family": SERIF, "font-size": size, "font-weight": 400,
+        ...(italic ? { "font-style": "italic" } : {}),
+      }, parent);
+      t.textContent = str;
+      return t;
+    }
+
+    function render() {
+      svg.innerHTML = "";
+      el("rect", { x: 0, y: 0, width: W, height: H, fill: "#FFFFFF" }, svg);
+      const logo = el("g", { id: "logo" }, svg);
+
+      // ---- Row 1: ∀SIC (Times "A" turned 180° inside its own cap box) ----
+      const a = ink("A", S);
+      const capH = -a.top;
+      const aCx = (a.left + a.right) / 2;
+      text(logo, "A", 0, 0, S).setAttribute("transform", `rotate(180 ${aCx.toFixed(2)} ${(-capH / 2).toFixed(2)})`);
+
+      const sic = ink("SIC", S);
+      const sicX = a.right + GAP_FORALL - sic.left;
+      text(logo, "SIC", sicX, 0, S);
+
+      const left = a.left;
+      const right = sicX + sic.right;
+
+      // ---- Row 2: clock waveform flowing into italic "lean" ----
+      const le = ink("lean", LEAN, true);
+      const xh = -ink("x", LEAN, true).top;     // x-height of the italic
+      const baseB = GAP_ROWS - le.top;            // baseline of "lean"
+      const leanX = right - le.right;             // right edge flush with the C
+      text(logo, "lean", leanX, baseB, LEAN, true);
+
+      // The wave's rails sit exactly on lean's baseline and x-height.
+      const lo = baseB - WAVE / 2;
+      const hi = baseB - xh + WAVE / 2;
+      const x0 = left + WAVE / 2;
+      const x1 = leanX + le.left - GAP_WAVE;
+      const halves = 7;                           // low, high, low, high, low, high, low
+      const h = (x1 - x0) / halves;
+      let d = `M ${x0.toFixed(2)} ${lo.toFixed(2)}`;
+      for (let i = 0; i < halves; i++) {
+        const y = i % 2 === 0 ? lo : hi;
+        const xa = x0 + i * h, xb = xa + h;
+        if (i > 0) d += ` L ${xa.toFixed(2)} ${y.toFixed(2)}`;
+        d += ` L ${xb.toFixed(2)} ${y.toFixed(2)}`;
+      }
+      el("path", {
+        d, fill: "none", stroke: INK, "stroke-width": WAVE,
+        "stroke-linejoin": "miter", "stroke-linecap": "square",
+      }, logo);
+
+      // ---- Frame ----
+      const top = Math.min(a.top, sic.top);
+      const bottom = baseB + Math.max(le.bottom, 0);
+      const fx = left - PAD, fy = top - PAD;
+      const fw = right - left + 2 * PAD, fh = bottom - top + 2 * PAD;
+      el("rect", {
+        x: fx, y: fy, width: fw, height: fh,
+        fill: "none", stroke: INK, "stroke-width": FRAME, "stroke-linejoin": "miter",
+      }, logo);
+
+      // Center the frame on the canvas (optically nudged up a hair).
+      const tx = W / 2 - (fx + fw / 2);
+      const ty = H / 2 - (fy + fh / 2) - 6;
+      logo.setAttribute("transform", `translate(${tx.toFixed(2)} ${ty.toFixed(2)})`);
+
+      svg.dataset.logoBox = JSON.stringify({
+        x: fx + tx - FRAME / 2, y: fy + ty - FRAME / 2, w: fw + FRAME, h: fh + FRAME,
+      });
+    }
+
+    function download(blob, name) {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url; link.download = name; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function saveSvg() {
+      const b = JSON.parse(svg.dataset.logoBox);
+      const m = 24;
+      const clone = svg.cloneNode(true);
+      clone.setAttribute("viewBox", `${b.x - m} ${b.y - m} ${b.w + 2 * m} ${b.h + 2 * m}`);
+      clone.querySelector("rect").remove(); // transparent background for the logo file
+      download(new Blob([new XMLSerializer().serializeToString(clone)], { type: "image/svg+xml" }), "asiclean-logo.svg");
+    }
+
+    function savePng(scale = 2) {
+      const src = new XMLSerializer().serializeToString(svg);
+      const img = new Image();
+      img.onload = () => {
+        const c = document.createElement("canvas");
+        c.width = W * scale; c.height = H * scale;
+        const g = c.getContext("2d");
+        g.drawImage(img, 0, 0, c.width, c.height);
+        c.toBlob((blob) => download(blob, "asiclean-logo.png"), "image/png");
+      };
+      img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(src);
+    }
+
+    const controls = document.getElementById("controls");
+    if (new URLSearchParams(location.search).get("ui") === "1") controls.classList.add("visible");
+    window.addEventListener("keydown", (e) => { if (e.key.toLowerCase() === "c") controls.classList.toggle("visible"); });
+    document.getElementById("savePng").addEventListener("click", () => savePng(2));
+    document.getElementById("saveSvg").addEventListener("click", saveSvg);
+
+    (document.fonts ? document.fonts.ready : Promise.resolve()).then(render);
+  </script>
+</body>
+</html>

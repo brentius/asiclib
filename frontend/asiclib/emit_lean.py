@@ -16,6 +16,7 @@ trust rests on `ASIClib.Cells` and this emitter, both differentially tested.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 import json
 
 from asiclib import __version__
@@ -50,38 +51,44 @@ FAST_CMP = {  # (unsigned, signed)
 
 
 class _Render:
-    def __init__(self, model: Model, optimise: bool = True):
+    def __init__(self, model: Model, optimise: bool = True, arg_names: tuple[str, str] = ("s", "i")):
         self.m = model
         self.optimise = optimise
+        self.arg_names = dict(zip(("s", "i"), arg_names))
         # a node bound in an earlier chunk, referenced as a carry field:
         # name -> the expression to use in place of the bare name
         self.imported: dict[str, str] = {}
-        # fields of a split structure live in a part: (space, name) -> part field
-        self.part: dict[tuple[str, str], str] = {}
-        for space, names in (("i", [x.name for x in model.inputs]),
-                             ("s", state_names(model))):
-            if len(names) > CHUNK:
-                for k, name in enumerate(names):
-                    self.part[(space, name)] = f"part{k // CHUNK}"
-        self.width = {}
+        # the access path of each field of `Input` and `State` (`part<k>.<name>`
+        # when the structure is split)
+        self.path: dict[str, dict[str, str]] = {
+            "i": field_paths([x.name for x in model.inputs]),
+            "s": field_paths(state_names(model))}
+        # input and register widths; a node's width is read from the node
+        # itself, so a render (one per probe or wire def) costs no pass over them
+        self.io_width: dict[tuple[str, str], int] = {}
         for sig in model.inputs:
-            self.width[("i", sig.name)] = sig.width
+            self.io_width[("i", sig.name)] = sig.width
         for var in model.states:
-            self.width[("s", var.name)] = var.width
-        for node in model.nodes:
-            self.width[("w", node.name)] = node.width
+            self.io_width[("s", var.name)] = var.width
+        self._out_paths: dict[int, dict[str, str]] = {}   # per cut model: its `Output` paths
+        self._mem_width: dict[str, int] | None = None
+
+    def width_of(self, r: Ref) -> int:
+        if r.space == "w":
+            return self.m.node(r.name).width
+        return self.io_width[(r.space, r.name)]
 
     def ref(self, r: Ref) -> str:
         if r.space in ("i", "s"):
-            part = self.part.get((r.space, r.name))
-            return f"{r.space}.{part}.{r.name}" if part else f"{r.space}.{r.name}"
+            binder = self.arg_names[r.space]
+            return f"{binder}.{self.path[r.space].get(r.name, r.name)}"
         return self.imported.get(r.name, r.name)
 
     def piece(self, p: Piece) -> str:
         if p.ref is None:
             return f"(Cells.lit {p.length} {p.value})" if self.optimise else f"{p.value}#{p.length}"
         name = self.ref(p.ref)
-        if p.lo == 0 and p.length == self.width[(p.ref.space, p.ref.name)]:
+        if p.lo == 0 and p.length == self.width_of(p.ref):
             return name
         return f"(Cells.sliceF {p.lo} {p.length} {name})"
 
@@ -142,7 +149,11 @@ class _Render:
         if n.op == "field":  # one output of an instance
             src, name = n.args
             inst = self.m.node(src.name).args[0]
-            return f"{self.ref(src)}.{field_path(inst.model.outputs, name, lambda o: o[0].name)}"
+            paths = self._out_paths.get(id(inst.model))
+            if paths is None:
+                paths = field_paths(inst.model.outputs, lambda o: o[0].name)
+                self._out_paths[id(inst.model)] = paths
+            return f"{self.ref(src)}.{paths[name]}"
         inst = n.args[0]
         sub = inst.model.name
         if n.op == "cutIn":
@@ -166,7 +177,11 @@ class _Render:
         while True:
             src = cur.args[0]
             if src.space == "s":
-                return next(m.width for m in self.m.memories if m.name == src.name)
+                if self._mem_width is None:
+                    self._mem_width = {}
+                    for m in self.m.memories:
+                        self._mem_width.setdefault(m.name, m.width)
+                return self._mem_width[src.name]
             cur = self.m.node(src.name)
 
     # -- chunked cones -------------------------------------------------------
@@ -333,10 +348,24 @@ def state_names(model: Model) -> list[str]:
 
 
 def field_path(items: list, name: str, key) -> str:
-    """The access path of field `name` in a structure of `items`, split as `_struct` splits."""
+    """The access path of field `name` in a structure of `items`, split as `_struct` splits.
+    One lookup scans `items`; for many, build the map once with `field_paths`."""
     names = [key(x) for x in items]
     k = names.index(name)
     return f"part{k // CHUNK}.{name}" if len(names) > CHUNK else name
+
+
+def field_paths(items: Sequence, key: Callable = str) -> dict[str, str]:
+    """`{name: field_path(items, name, key)}` for every field, in one pass."""
+    names = [key(x) for x in items]
+    out: dict[str, str] = {}
+    if len(names) > CHUNK:
+        for k, name in enumerate(names):
+            out.setdefault(name, f"part{k // CHUNK}.{name}")   # the first, as `list.index`
+    else:
+        for name in names:
+            out.setdefault(name, name)
+    return out
 
 
 def mk_record(ty: str, values: list[str]) -> str:
@@ -366,11 +395,34 @@ def probe_def(model: Model, name: str, ref: Ref, bit: int = 0,
                                              [f"(s : {state_ty})"], ["s"])
     expr = access[ref.name]
     if node.width != 1 or bit != 0:
-        expr = f"(BitVec.extractLsb' {bit} 1 {expr})"
+        expr = f"(Cells.sliceF {bit} 1 {expr})"
     lines = prelude + [f"/-- Bit {bit} of the RTL net `{ref.name}`, as a function of the state. -/",
                        f"def {name} (s : {state_ty}) : BitVec 1 :="] + body + [f"  {expr}", ""]
     defs = [l.split()[1] for l in prelude if l.startswith("def ")] + [name]
     return lines, defs
+
+
+def wire_def(model: Model, name: str, node_name: str, bit: int | None, state_ty: str,
+             input_ty: str, arg_names: tuple[str, str] = ("s", "i")) -> tuple[list[str], list[str]]:
+    """Emit a wire or one bit of it, with the names of its unfoldable definitions."""
+    node = model.node(node_name)
+    if node.width == 0:
+        raise AssertionError(f"{name}: {node_name} is not a value")
+    render = _Render(model, arg_names=arg_names)
+    s, i = arg_names
+    binders = [f"({s} : {state_ty})", f"({i} : {input_ty})"]
+    prelude, body, access = render.emit_cone(model.cone([node_name]), {node_name}, name,
+                                             binders, list(arg_names))
+    expr = access[node_name]
+    if bit is None:
+        ty, doc = f"BitVec {node.width}", f"The RTL/gate net `{node_name}`."
+    else:
+        ty, doc = "BitVec 1", f"Bit {bit} of the net `{node_name}`."
+        if node.width != 1:
+            expr = f"(Cells.sliceF {bit} 1 {expr})"
+    lines = prelude + [f"/-- {doc} -/", f"def {name} {' '.join(binders)} : {ty} :="]
+    lines += body + [f"  {expr}", ""]
+    return lines, [line.split()[1] for line in prelude if line.startswith("def ")] + [name]
 
 
 def derives_eq(model: Model) -> bool:

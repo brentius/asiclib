@@ -2,9 +2,8 @@
 
 The same seeded random stimulus drives both:
 
-* the Lean model, emitted to a standalone file with a `main` that reads one
-  input vector per line and prints `out s i` before stepping `next s i`, run
-  with `lake env lean --run` (the interpreter, so no build is needed);
+* the Lean model, reading one input per line and emitting the output before
+  stepping the state, through the Lean worker or the standalone interpreter;
 * the original Verilog sources under iverilog, in a generated testbench:
   inputs change at 10n+1, outputs are sampled at 10n+5, the active clock edge
   is at 10(n+1).
@@ -17,12 +16,14 @@ difference is a failure: the cycle, the output, and both values are reported.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import random
 import tempfile
 
-from asiclib import emit_lean, tools
+from asiclib import emit_lean, lean_worker, sim, tools
 from asiclib.config import Design
 from asiclib.errors import ASIClibError
 from asiclib.ir import Model, Ref
@@ -116,41 +117,114 @@ def write_trace(model: Model, rows: list[list[str]], path: str | Path) -> None:
                           encoding="utf-8")
 
 
-def _lean_main(model: Model, namespace: str) -> str:
+def _lean_driver(model: Model, namespace: str, observation: str, eval_name: str | None) -> str:
     fields = ", ".join(f"{s.name} := BitVec.ofNat {s.width} (v.getD {k} 0)"
                        for k, s in enumerate(model.inputs))
-    shows = "".join(f" ++ \" \" ++ bin o.{s.name}" for s, _ in model.outputs)
-    return f"""
-open {namespace} in
-def bin {{w : Nat}} (x : BitVec w) : String :=
-  String.ofList ((List.range w).reverse.map fun k => if x.getLsbD k then '1' else '0')
+    helpers = f"""
+namespace {namespace}
 
-open {namespace} in
-partial def loop (h : IO.FS.Stream) (s : State) : IO Unit := do
+private def bin {{w : Nat}} (x : BitVec w) : String := Id.run do
+  let mut result := ""
+  for k in [:w] do
+    result := result.push (if x.getLsbD (w - 1 - k) then '1' else '0')
+  return result
+
+private def parseInput (line : String) : Input := Id.run do
+  let mut v : Array Nat := #[]
+  let mut value := 0
+  let mut hasDigit := false
+  for c in line do
+    if c == ' ' then
+      if hasDigit then
+        v := v.push value
+        value := 0
+        hasDigit := false
+    else if c.isDigit then
+      value := value * 10 + (c.toNat - '0'.toNat)
+      hasDigit := true
+  if hasDigit then
+    v := v.push value
+  return {{ {fields} }}
+
+private def observe (s : State) (i : Input) : String :=
+{observation}
+"""
+    if eval_name is not None:
+        return helpers + f"""
+def {eval_name} (input : String) : String := Id.run do
+  if input.isEmpty then return ""
+  let lines := input.splitOn "\\n"
+  let lines := if input.endsWith "\\n" then lines.dropLast else lines
+  let mut s := init
+  let mut output : Array String := #[]
+  for line in lines do
+    let i := parseInput line
+    output := output.push (observe s i)
+    s := next s i
+  return "\\n".intercalate output.toList
+
+end {namespace}
+"""
+    return helpers + f"""
+partial def runStream (h : IO.FS.Stream) (s : State) : IO Unit := do
   let line ← h.getLine
   if line.isEmpty then return
-  let toks := (line.splitOn " ").map (fun t => String.ofList (t.toList.filter Char.isDigit))
-  let v : List Nat := (toks.filter (· ≠ "")).map String.toNat!
-  let i : Input := {{ {fields} }}
-  let o := out s i
-  IO.println ("@out"{shows})
-  loop h (next s i)
+  let i := parseInput line
+  IO.println (observe s i)
+  runStream h (next s i)
+
+end {namespace}
 
 def main : IO Unit := do
-  loop (← IO.getStdin) {namespace}.init
+  {namespace}.runStream (← IO.getStdin) {namespace}.init
 """
 
 
-def run_lean(model: Model, rows: list[list[int]], work: Path, timeout: float = 900) -> list[list[str]]:
-    lake = tools.require("lake")
-    ns = f"DiffTest.{model.name}"
-    src = work / "DiffTest.lean"
-    src.write_text(emit_lean.emit(model, ns) + _lean_main(model, ns), encoding="utf-8")
-    text = "".join("c " + " ".join(map(str, row)) + "\n" for row in rows)
-    result = tools.run([lake, "env", "lean", "--run", src], tools.lean_root(), input=text, timeout=timeout)
+def _lean_output_driver(model: Model, namespace: str, eval_name: str | None) -> str:
+    shows = "".join(f' ++ " " ++ bin o.{s.name}' for s, _ in model.outputs)
+    return _lean_driver(model, namespace, f'  let o := out s i\n  "@out"{shows}', eval_name)
+
+
+def _lean_main(model: Model, namespace: str) -> str:
+    return _lean_output_driver(model, namespace, None)
+
+
+def _lean_eval_driver(model: Model, namespace: str) -> str:
+    return _lean_output_driver(model, namespace, "asiclibDiffRun")
+
+
+def _run_lean_driver(src: Path, source: str, eval_source: str, fn_name: str,
+                     rows: list[list[int]], timeout: float) -> str:
+    src.write_text(source, encoding="utf-8")
+    input_text = "".join("c " + " ".join(map(str, row)) + "\n" for row in rows)
+    if lean_worker.available():
+        evaluated = lean_worker.eval_str(src, eval_source, fn_name, input_text,
+                                         module_name=src.stem, timeout=timeout)
+        if evaluated is not None:
+            ok, output, log = evaluated
+            if not ok:
+                raise ASIClibError(f"the Lean model failed to run:\n{log.strip()[-3000:]}")
+            return output
+    if tools.is_run_patched():
+        cmd = [tools.require("lake"), "env", "lean", "--run", src]
+        result = tools.run(cmd, tools.lean_root(), input=input_text, timeout=timeout)
+    else:
+        lean_cmd, lean_path = tools.lean_env()
+        result = tools.run([*lean_cmd, "--run", src], tools.lean_root(), input=input_text,
+                           timeout=timeout, env_overrides={"LEAN_PATH": lean_path})
     if result.returncode != 0:
         raise ASIClibError(f"the Lean model failed to run:\n{result.stdout.strip()[-3000:]}")
-    return [l.split()[1:] for l in result.stdout.splitlines() if l.startswith("@out")]
+    return result.stdout
+
+
+def run_lean(model: Model, rows: list[list[int]], work: Path, timeout: float = 900) -> list[list[str]]:
+    ns = f"DiffTest.{model.name}"
+    src = work / "DiffTest.lean"
+    model_source = emit_lean.emit(model, ns)
+    output = _run_lean_driver(src, model_source + _lean_main(model, ns),
+                              model_source + _lean_eval_driver(model, ns), f"{ns}.asiclibDiffRun",
+                              rows, timeout)
+    return [line.split()[1:] for line in output.splitlines() if line.startswith("@out")]
 
 
 def testbench(model: Model, rows: list[list[int]], top: str) -> str:
@@ -392,42 +466,35 @@ def difftest(design: Design, model: Model, cycles: int = 500, seed: int = 1,
     with tempfile.TemporaryDirectory(prefix="asiclib-diff-") as tmp:
         work = Path(workdir).resolve() if workdir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
-        lean = run_lean(model, rows, work, timeout)
-        if trace_out:
-            write_trace(model, lean, trace_out)
-        ref = zero_init_rtl(design, work) if zero_init else design
-        rtl = run_verilog(ref, model, rows, work, timeout)
+
+        def simulate_rtl() -> list[list[str]]:
+            ref = zero_init_rtl(design, work) if zero_init else design
+            return run_verilog(ref, model, rows, work, timeout)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lean_run = pool.submit(run_lean, model, rows, work, timeout)
+            rtl_run = pool.submit(simulate_rtl)
+            lean = lean_run.result()
+            if trace_out:
+                write_trace(model, lean, trace_out)
+            rtl = rtl_run.result()
         if rtl_trace_out:
             write_trace(model, rtl, rtl_trace_out)
     return compare(model, lean, rtl, cycles)
 
 
+def _lean_state_driver(model: Model, namespace: str, probes: list[str],
+                       eval_name: str | None) -> str:
+    paths = emit_lean.field_paths(emit_lean.state_names(model), str)
+    shows = "".join(f' ++ " " ++ bin s.{paths[v.name]}' for v in model.states)
+    shows += "".join(f' ++ " " ++ bin ({p} s)' for p in probes)
+    return _lean_driver(model, namespace, f'  "@st"{shows}', eval_name)
+
+
 def _lean_state_main(model: Model, namespace: str, probes: list[str] = ()) -> str:
     """A `main` printing every register (not memories) each cycle, before the step,
     then each probe (a def from `emit_lean.probe_def`, taking the state)."""
-    fields = ", ".join(f"{s.name} := BitVec.ofNat {s.width} (v.getD {k} 0)"
-                       for k, s in enumerate(model.inputs))
-    names = emit_lean.state_names(model)
-    shows = "".join(f" ++ \" \" ++ bin s.{emit_lean.field_path(names, v.name, str)}" for v in model.states)
-    shows += "".join(f" ++ \" \" ++ bin ({p} s)" for p in probes)
-    return f"""
-open {namespace} in
-def bin {{w : Nat}} (x : BitVec w) : String :=
-  String.ofList ((List.range w).reverse.map fun k => if x.getLsbD k then '1' else '0')
-
-open {namespace} in
-partial def loop (h : IO.FS.Stream) (s : State) : IO Unit := do
-  let line ← h.getLine
-  if line.isEmpty then return
-  let toks := (line.splitOn " ").map (fun t => String.ofList (t.toList.filter Char.isDigit))
-  let v : List Nat := (toks.filter (· ≠ "")).map String.toNat!
-  let i : Input := {{ {fields} }}
-  IO.println ("@st"{shows})
-  loop h (next s i)
-
-def main : IO Unit := do
-  loop (← IO.getStdin) {namespace}.init
-"""
+    return _lean_state_driver(model, namespace, probes, None)
 
 
 def state_trace(model: Model, rows: list[list[int]], work: Path, *,
@@ -441,7 +508,8 @@ def state_probe_trace(model: Model, rows: list[list[int]], work: Path,
                       ) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
     """The registers per cycle, and the bit each probe takes, where a probe is
     `(wire Ref, bit)` evaluated on that cycle's state (`emit_lean.probe_def`)."""
-    lake = tools.require("lake")
+    if not os.environ.get("ASICLIB_LEAN_TRACE") and sim.can_simulate(model):
+        return sim.state_probe_trace(model, rows, probes)
     ns = f"StateTrace.{model.name}"
     probes = probes or {}
     defs: list[str] = []
@@ -454,14 +522,11 @@ def state_probe_trace(model: Model, rows: list[list[int]], work: Path,
         # inside the model namespace, so `State` and `Cells` mean what they do there
         head, tail = text.rsplit(f"end {ns}", 1)
         text = head + "\n".join(defs) + f"\nend {ns}" + tail
-    src.write_text(text + _lean_state_main(model, ns, list(probes)), encoding="utf-8")
-    text = "".join("c " + " ".join(map(str, row)) + "\n" for row in rows)
-    result = tools.run([lake, "env", "lean", "--run", src], tools.lean_root(),
-                       input=text, timeout=timeout)
-    if result.returncode != 0:
-        raise ASIClibError(f"the Lean model failed to run:\n{result.stdout.strip()[-3000:]}")
+    output = _run_lean_driver(src, text + _lean_state_main(model, ns, list(probes)),
+                              text + _lean_state_driver(model, ns, list(probes), "asiclibStateRun"),
+                              f"{ns}.asiclibStateRun", rows, timeout)
     out, values = [], {p: [] for p in probes}
-    for line in result.stdout.splitlines():
+    for line in output.splitlines():
         if line.startswith("@st"):
             vals = line.split()[1:]
             out.append({v.name: x for v, x in zip(model.states, vals)})

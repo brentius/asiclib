@@ -10,6 +10,8 @@
     asiclib cuts design.toml               prove the composed model equal to the flat one
     asiclib netlist design.toml            prove the RTL equal to its gate-level netlist
     asiclib equiv a.toml b.toml            prove two revisions (or views) of a design equal
+    asiclib rtl-equiv design.toml          prove the Lean model equal to the elaborated RTL
+    asiclib spec design.toml               check and audit the [spec] Lean theorem
     asiclib prove design.toml [-o MInv.lean]  prove the embedded assertions (IC3 + Lean)
     asiclib difftest design.toml           the model against iverilog, random stimulus
 """
@@ -183,6 +185,26 @@ def cmd_cuts(args) -> int:
     return 0 if result.ok else 1
 
 
+def cmd_rtl_equiv(args) -> int:
+    from asiclib import ir, rtl_equiv
+    design = _design(args)
+    model = ir.build(elaborate(dataclasses.replace(design, cuts=[]), args.workdir), design)
+    result = rtl_equiv.prove(design, model, args.workdir, args.timeout)
+    print(result.render())
+    return 0 if result.ok else 1
+
+
+def cmd_spec(args) -> int:
+    from asiclib import ir, spec_check
+    design = config.load(args.design)
+    if not design.spec:
+        raise ASIClibError("design declares no [spec] section")
+    model = ir.build(elaborate(dataclasses.replace(design, cuts=[]), args.workdir), design)
+    result = spec_check.prove(model, design, args.workdir, args.timeout)
+    print(result.render())
+    return 0 if result.ok else 1
+
+
 def _prove_cuts(args, design) -> int:
     """Each cut's assertions once, and the guarantee every instance gets."""
     from asiclib import cuts
@@ -336,6 +358,18 @@ def main(argv: list[str] | None = None) -> int:
     _add_design_args(p)
     p.add_argument("--workdir", help="keep the generated Lean bundle here")
     p.set_defaults(func=cmd_cuts)
+
+    p = sub.add_parser("rtl-equiv", help="prove the generated Lean model equal to the elaborated RTL")
+    _add_design_args(p)
+    p.add_argument("--timeout", type=float, default=600, help="seconds for Lean export and SAT miter")
+    p.add_argument("--workdir", help="keep exported Verilog, JSON and Yosys logs here")
+    p.set_defaults(func=cmd_rtl_equiv)
+
+    p = sub.add_parser("spec", help="check and audit the [spec] Lean theorem against the current RTL")
+    p.add_argument("design", help="design.toml")
+    p.add_argument("--timeout", type=float, default=3600, help="seconds per Lean invocation")
+    p.add_argument("--workdir", help="keep the generated RTL model and audit files here")
+    p.set_defaults(func=cmd_spec)
 
     p = sub.add_parser("prove", help="prove the embedded assertions: model checker invariant, re-proved in Lean")
     _add_design_args(p)

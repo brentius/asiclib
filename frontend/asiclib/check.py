@@ -5,17 +5,20 @@ The workflow for a design.toml:
 1. **inventory**: the fixed Yosys recipe; is every cell kind modelled? If not,
    the report lists what is missing and stops.
 2. **model**: build the model representation used by the Lean emitter.
-3. **difftest**: the model against iverilog on random stimulus (catches a
-   wrong model before anything is proved about it).
-4. **reset**: with the `[reset]` held active, every register bit whose next
+3. **difftest**: the model against iverilog on random stimulus.
+4. **rtl_equiv**: the Lean definitions against independently elaborated RTL.
+5. **reset**: with the `[reset]` held active, every register bit whose next
    value is a constant reaches it within `[check] reset_cycles` cycles; each
    such constant is re-proved in Lean.
-5. **prove**: the design's embedded `assert`s (IC3 invariant, re-proved in Lean),
+6. **prove**: the design's embedded `assert`s (IC3 invariant, re-proved in Lean),
    when it has any.
-6. **interfaces**: the declared `[interfaces]` protocols, through the same flow.
-7. **cuts**: `composed_eq_flat`, when the design declares `[cuts]`.
-8. **netlist**: RTL ≡ gate-level netlist, when it declares `[netlist]`.
-9. **equiv**: revision ≡ revision, for each `[check] equiv` design.
+7. **interfaces**: the declared `[interfaces]` protocols, through the same flow.
+8. **cuts**: `composed_eq_flat`, when the design declares `[cuts]`.
+9. **netlist**: RTL ≡ gate-level netlist, when it declares `[netlist]`.
+10. **equiv**: revision ≡ revision, for each `[check] equiv` design.
+11. **spec**: the Lean theorem declared in `[spec]`.
+
+After inventory and model pass, steps run concurrently and appear in this order.
 
 Each step is PASS (a theorem the Lean kernel checked, or agreement with the
 simulator), FAIL (a counterexample, a disagreement or a failed proof), SKIP (it
@@ -25,11 +28,14 @@ report records the source hash and tool versions with every result.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 import datetime
 import json
+import os
 from pathlib import Path
 from subprocess import TimeoutExpired
+from threading import Lock
 import time
 import traceback
 
@@ -46,6 +52,7 @@ class Step:
     summary: str
     seconds: float = 0.0
     log: str = ""
+    axioms: list[str] | None = None
 
 
 @dataclass
@@ -62,10 +69,15 @@ class Report:
         return all(s.status in (PASS, SKIP) for s in self.steps)
 
     def to_json(self) -> dict:
+        steps = []
+        for s in self.steps:
+            entry = {"name": s.name, "status": s.status, "summary": s.summary,
+                     "seconds": round(s.seconds, 2), "log": s.log[-20000:]}
+            if s.axioms is not None:
+                entry["axioms"] = s.axioms
+            steps.append(entry)
         return {"asiclib": __version__, "design": self.design, "top": self.top, "source_sha256": self.digest,
-                "started": self.started, "ok": self.ok, "tools": self.tools,
-                "steps": [{"name": s.name, "status": s.status, "summary": s.summary,
-                           "seconds": round(s.seconds, 2), "log": s.log[-20000:]} for s in self.steps]}
+                "started": self.started, "ok": self.ok, "tools": self.tools, "steps": steps}
 
     def render(self) -> str:
         lines = [f"asiclib check {self.design}: {self.top} (sources sha256 {self.digest[:16]}...)"]
@@ -83,6 +95,12 @@ class Report:
                   "| Step | Status | Result | Time |", "|---|---|---|---|"]
         for s in self.steps:
             lines.append(f"| {s.name} | {s.status} | {s.summary.replace('|', '/')} | {s.seconds:.1f} s |")
+        audited = [s for s in self.steps if s.axioms is not None]
+        if audited:
+            lines += ["", "## Proof axioms", ""]
+            for s in audited:
+                ax = ", ".join(f"`{a}`" for a in s.axioms) if s.axioms else "none (pure kernel)"
+                lines.append(f"- **{s.name}**: {ax}")
         for s in self.steps:
             if s.status in (FAIL, ERROR) and s.log:
                 lines += ["", f"## {s.name}: {s.status}", "", "```text", s.log[-6000:].strip(), "```"]
@@ -103,8 +121,13 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
     skip = set(opts.get("skip", []))
     report = Report(str(design_path), design.top,
                     started=datetime.datetime.now().isoformat(timespec="seconds"),
-                    tools={t: tools.version(t) for t in ("yosys", "iverilog", "lake", "pono")})
-    say = echo or (lambda s: None)
+                    tools=tools.versions(("yosys", "iverilog", "lake", "pono")))
+    echo_lock = Lock()
+
+    def say(message: str) -> None:
+        if echo is not None:
+            with echo_lock:
+                echo(message)
 
     def step(name: str, fn) -> Step:
         if only and name not in only and name not in ("inventory", "model"):
@@ -125,7 +148,6 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
                 s = Step(name, ERROR, f"{type(exc).__name__}: {_first_line(str(exc))}",
                          log=traceback.format_exc())
             s.seconds = s.seconds or time.monotonic() - t0
-        report.steps.append(s)
         say(f"  {s.status:5} {name:10} {s.summary}")
         return s
 
@@ -159,13 +181,21 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
                               work / "difftest", opts.get("reset_cycles", 2))
         return Step("difftest", PASS if r.ok else FAIL, r.render().splitlines()[0], log=r.render())
 
+    def do_rtl_equiv() -> Step:
+        from asiclib import rtl_equiv
+        r = rtl_equiv.prove(design, state["model"], work / "rtl_equiv", opts.get("timeout", 600))
+        if r.status == "skipped":
+            return Step("rtl_equiv", SKIP, r.summary, r.seconds, r.log)
+        return Step("rtl_equiv", PASS if r.ok else FAIL, r.summary, r.seconds, r.log)
+
     def do_reset() -> Step:
         if not design.reset:
             return Step("reset", SKIP, "no [reset] declared")
         from asiclib import reset_check
         r = reset_check.prove(state["model"], design, work / "reset", opts.get("reset_cycles", 2))
+        axioms = r.axioms if (r.ok and r.analysis.reset_bits) else None
         return Step("reset", PASS if r.ok else FAIL, r.summary(), r.seconds,
-                    "" if r.ok else r.render())
+                    "" if r.ok else r.render(), axioms=axioms)
 
     def proof_step(name: str, model) -> Step:
         from asiclib import invariant
@@ -176,8 +206,10 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
         summary = {"proved": f"PROVED on every cycle: {what} (invariant from {r.engine}, re-proved in Lean)",
                    "refuted": f"REFUTED: an assertion fails ({what}); counterexample in the log",
                    "unknown": f"UNKNOWN: no invariant or counterexample within the timeout ({what})",
+                   "vacuous": f"VACUOUS: {r.vacuity or 'assertions are vacuously satisfied'} ({what})",
                    "lean-failed": "LEAN FAILED: the invariant did not re-prove (a bug: please report)"}[r.status]
-        return Step(name, PASS if r.ok else (ERROR if r.status == "unknown" else FAIL), summary, log=r.log)
+        return Step(name, PASS if r.ok else (ERROR if r.status == "unknown" else FAIL),
+                    summary, log=r.log, axioms=r.axioms if r.ok else None)
 
     def do_prove() -> Step:
         model = state["model"]
@@ -202,8 +234,9 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
         if not design.cuts:
             return Step("cuts", SKIP, "no [cuts] declared")
         from asiclib import cuts
-        r = cuts.prove(design, work / "cuts")
-        return Step("cuts", PASS if r.ok else FAIL, _first_line(r.render()), r.seconds, r.log)
+        r = cuts.prove(design, work / "cuts", flat_net=state["net"])
+        return Step("cuts", PASS if r.ok else FAIL, _first_line(r.render()), r.seconds, r.log,
+                    axioms=r.axioms if r.ok else None)
 
     def do_netlist() -> Step:
         if not design.netlist:
@@ -212,7 +245,8 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
         matches, r = netlist_eq.prove(design, work / "netlist")
         return Step("netlist", PASS if r.ok else FAIL,
                     f"{len(matches)} flops matched; " + _first_line(r.render()), r.seconds,
-                    "\n\n".join(part for part in (r.notes, r.log) if part))
+                    "\n\n".join(part for part in (r.notes, r.log) if part),
+                    axioms=r.axioms if r.ok else None)
 
     def do_equiv() -> Step:
         others = opts.get("equiv", [])
@@ -225,17 +259,29 @@ def run(design_path: str | Path, workdir: str | Path, only: list[str] | None = N
                                Path(design_path).stem, Path(other).stem)
             results.append(r)
         ok = all(r.ok for r in results)
+        axioms = sorted({ax for r in results for ax in r.axioms}) if ok else None
         return Step("equiv", PASS if ok else FAIL, "; ".join(_first_line(r.render()) for r in results),
-                    log="\n\n".join(r.render() for r in results))
+                    log="\n\n".join(r.render() for r in results), axioms=axioms)
 
-    if step("inventory", do_inventory).status != PASS:
-        return report
-    if step("model", do_model).status != PASS:
-        return report
-    for name, fn in (("difftest", do_difftest), ("reset", do_reset), ("prove", do_prove),
-                     ("interfaces", do_interfaces), ("cuts", do_cuts), ("netlist", do_netlist),
-                     ("equiv", do_equiv)):
-        step(name, fn)
+    def do_spec() -> Step:
+        if not design.spec:
+            return Step("spec", SKIP, "no [spec] declared")
+        from asiclib import spec_check
+        r = spec_check.prove(state["model"], design, work / "spec", opts.get("timeout", 600))
+        return Step("spec", PASS if r.ok else FAIL, f"{r.theorem}: {r.summary}", r.seconds,
+                    r.log, axioms=r.axioms if r.ok else None)
+
+    for name, fn in (("inventory", do_inventory), ("model", do_model)):
+        result = step(name, fn)
+        report.steps.append(result)
+        if result.status != PASS:
+            return report
+    post_model = (("difftest", do_difftest), ("rtl_equiv", do_rtl_equiv),
+                  ("reset", do_reset), ("prove", do_prove), ("interfaces", do_interfaces),
+                  ("cuts", do_cuts), ("netlist", do_netlist), ("equiv", do_equiv), ("spec", do_spec))
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        futures = [pool.submit(step, name, fn) for name, fn in post_model]
+        report.steps.extend(future.result() for future in futures)
     return report
 
 
