@@ -170,7 +170,23 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    # An exited daemon this process started stays a zombie (and `kill(pid, 0)`
+    # succeeds on it) until reaped: reap it if it is our child...
+    try:
+        reaped, _ = os.waitpid(pid, os.WNOHANG)
+        if reaped == pid:
+            return False
+    except ChildProcessError:
+        pass  # not our child
+    except OSError:
+        pass
+    # ...and treat any other zombie as gone.
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as stat:
+            state = stat.read().rsplit(")", 1)[1].split()[0]
+        return state not in ("Z", "X")
+    except (OSError, IndexError):
+        return True
 
 
 # ---------------------------------------------------------------------------
