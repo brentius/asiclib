@@ -14,6 +14,9 @@ The property is the conjunction of the model's `assert` checks; `bad` is its
 negation. Its `assume` checks become `constraint`s. Inputs are named `in__<field>` so they can never be confused with a
 state field.
 
+A cover query instead asks for one cover's `en && a`. Both queries use the
+same initial states, transitions and assumptions.
+
 The assertions read the inputs of the cycle, while a checker proves
 properties of the state, so the property is delayed into one extra register
 `asiclib__ok` (initially 1, next value the property of the cycle) and `bad` is
@@ -25,7 +28,7 @@ properties of the state, so the property is delayed into one extra register
 from __future__ import annotations
 
 from asiclib.errors import Unsupported
-from asiclib.ir import Bus, Model, Node, Piece, Ref
+from asiclib.ir import Bus, Check, Model, Node
 
 OK = "asiclib__ok"
 
@@ -188,51 +191,169 @@ class _Btor:
             return self.uext(acc, 1, y)
         raise Unsupported(f"{n.origin or n.name}: cell `{op}` has no BTOR2 form for the model checker")
 
-    def build(self) -> str:
+    def build(self, cover: Check | None = None, *, delay_cover: bool = False) -> str:
         m = self.m
         if m.instances:
             raise Unsupported("the model checker runs on the flat model (no cut instances)")
         if m.memories:
             raise Unsupported(f"memories ({', '.join(x.name for x in m.memories)}) are not supported by "
                               f"the model checker yet")
-        asserts = m.asserts()
-        if not asserts:
+        checks = [cover] if cover is not None else m.asserts()
+        if not checks:
             raise Unsupported("the design has no assertions to prove")
         for sig in m.inputs:
             self.width[("i", sig.name)] = sig.width
             self.refs[("i", sig.name)] = self.emit(f"input {self.sort(sig.width)} in__{sig.name}")
         inits = {v.name: self.const(v.width, v.init) for v in m.states}  # pono: before the states
-        one = self.const(1, 1)
+        delay = cover is None or delay_cover
+        monitor_init = self.const(1, int(cover is None)) if delay else None
         for v in m.states:
             self.width[("s", v.name)] = v.width
             self.refs[("s", v.name)] = self.emit(f"state {self.sort(v.width)} {v.name}")
-        okv = self.emit(f"state {self.sort(1)} {OK}")
-        self.emit(f"init {self.sort(1)} {okv} {one}")
+        if delay:
+            name = OK if cover is None else "asiclib__cover_hit"
+            if cover is not None:
+                used = {v.name for v in m.states}
+                while name in used:
+                    name += "_"
+            monitor = self.emit(f"state {self.sort(1)} {name}")
+            self.emit(f"init {self.sort(1)} {monitor} {monitor_init}")
         for v in m.states:
             sid = self.refs[("s", v.name)]
             self.emit(f"init {self.sort(v.width)} {sid} {inits[v.name]}")
         assumes = m.assumes()
-        roots = [v.next for v in m.states if v.next] +             [b for c in asserts + assumes for b in (c.en, c.a)]
+        roots = [v.next for v in m.states if v.next] + [b for c in checks + assumes for b in (c.en, c.a)]
         for n in m.cone(roots):
             self.width[("w", n.name)] = n.width
             self.refs[("w", n.name)] = self.node(n)
         for v in m.states:
             nid = self.refs[("w", v.next)] if v.next else self.refs[("s", v.name)]
             self.emit(f"next {self.sort(v.width)} {self.refs[('s', v.name)]} {nid}")
-        ok = None
-        for c in asserts:
-            (en, wen), (av, wa) = self.bus(c.en), self.bus(c.a)
-            one = self.op(1, "or", self.op(1, "not", self.bool1(en, wen)), self.bool1(av, wa))
-            ok = one if ok is None else self.op(1, "and", ok, one)
+        def implies(c: Check) -> int:
+            en, a = self.bool1(*self.bus(c.en)), self.bool1(*self.bus(c.a))
+            return self.op(1, "or", self.op(1, "not", en), a)
+
         for c in assumes:  # every step of a trace satisfies the assumptions
-            (en, wen), (av, wa) = self.bus(c.en), self.bus(c.a)
-            self.emit(f"constraint {self.op(1, 'or', self.op(1, 'not', self.bool1(en, wen)), self.bool1(av, wa))}")
-        # the property reads inputs: a checker wants a property of the state,
-        # so it is delayed into the register `OK` (see the module docstring)
-        self.emit(f"next {self.sort(1)} {okv} {ok}")
-        self.emit(f"bad {self.op(1, 'not', okv)}")
+            premise = implies(c)
+            if delay_cover:
+                # Pono needs a state-only bad property. Its extra frame may
+                # occur even if the cover cycle has no legal successor input.
+                premise = self.op(1, "or", monitor, premise)
+            self.emit(f"constraint {premise}")
+        if cover is not None:
+            hit = self.op(1, "and", self.bool1(*self.bus(cover.en)), self.bool1(*self.bus(cover.a)))
+            if delay_cover:
+                self.emit(f"next {self.sort(1)} {monitor} {hit}")
+                hit = monitor
+            self.emit(f"bad {hit}")
+        else:
+            ok = implies(checks[0])
+            for c in checks[1:]:
+                ok = self.op(1, "and", ok, implies(c))
+            self.emit(f"next {self.sort(1)} {monitor} {ok}")
+            self.emit(f"bad {self.op(1, 'not', monitor)}")
         return "\n".join(self.lines) + "\n"
 
 
 def emit(model: Model) -> str:
     return _Btor(model).build()
+
+
+def emit_cover(model: Model, cover: Check, *, delayed: bool = False) -> str:
+    return _Btor(model).build(cover, delay_cover=delayed)
+
+
+_VERILOG_UNARY = {"not": "~", "neg": "-", "redand": "&", "redor": "|", "redxor": "^"}
+_VERILOG_BINARY = {
+    "and": "&", "or": "|", "xor": "^", "xnor": "~^", "add": "+", "sub": "-", "mul": "*",
+    "eq": "==", "neq": "!=", "sll": "<<", "srl": ">>", "sra": ">>>",
+    **{sign + op: symbol for sign in ("u", "s")
+       for op, symbol in (("lt", "<"), ("lte", "<="), ("gt", ">"), ("gte", ">="))},
+}
+
+
+def _verilog_ref(node: str) -> str:
+    return f"~n{node[1:]}" if node.startswith("-") else f"n{node}"
+
+
+def _verilog_expr(op: str, args: list[str]) -> str:
+    refs = [_verilog_ref(arg) for arg in args]
+    if op in _VERILOG_UNARY:
+        return f"{_VERILOG_UNARY[op]}({refs[0]})"
+    if op in _VERILOG_BINARY:
+        a, b = refs
+        if op in {"slt", "slte", "sgt", "sgte"}:
+            a, b = f"$signed({a})", f"$signed({b})"
+        if op == "sra":
+            a = f"$signed({a})"
+        return f"{a} {_VERILOG_BINARY[op]} {b}"
+    if op == "ite":
+        return f"{refs[0]} ? {refs[1]} : {refs[2]}"
+    if op == "slice":
+        return f"n{args[0]}[{args[1]}:{args[2]}]"
+    if op == "concat":
+        return "{" + ", ".join(refs) + "}"
+    if op in {"uext", "sext"}:
+        return f"$signed({refs[0]})" if op == "sext" else refs[0]
+    raise Unsupported(f"ABC BTOR2 lowering does not support {op!r}")
+
+
+def assertion_verilog(text: str) -> tuple[str, dict[str, tuple[str, int, int]]]:
+    """Lower our assertion BTOR2 to Verilog for Yosys to bit-blast.
+
+    Numeric wire names recover the original SMT field, width and initial value
+    via the AIGER latch map. The implicit global clock is one IR step even
+    when the original RTL uses multiple edge domains or clock enables.
+    """
+    sorts: dict[str, int] = {}
+    states: dict[str, tuple[str, int]] = {}
+    init: dict[str, int] = {}
+    constants: dict[str, str] = {}
+    ports = []
+    body = []
+    monitor = None
+    bads = 0
+    for line in text.splitlines():
+        node, op, *args = line.split()
+        if op == "sort" and args[0] == "bitvec":
+            sorts[node] = int(args[1])
+            continue
+        if op == "bad":
+            body.append(f"always @* assert (!({_verilog_ref(args[0])}));")
+            bads += 1
+            continue
+        if op == "constraint":
+            if monitor is None:
+                raise Unsupported("ABC BTOR2 lowering needs a named assertion monitor")
+            # The delayed bad signal already sampled the property at a legal
+            # input. Allow that signal through ABC fold even if the state it
+            # arrives in cannot satisfy the assumptions on the following cycle.
+            body.append(f"always @* assume (!{monitor} || {_verilog_ref(args[0])});")
+            continue
+        width = sorts[args[0]]
+        name = f"n{node}"
+        if op == "input":
+            ports.append(f"input [{width - 1}:0] {name}")
+        elif op == "state":
+            states[name] = (args[1], width)
+            body.append(f"reg [{width - 1}:0] {name};")
+            if args[1] == OK:
+                monitor = name
+        elif op == "init":
+            target = f"n{args[1]}"
+            bits = constants[args[2]]
+            init[target] = int(bits, 2)
+            body.append(f"initial {target} = {width}'b{bits};")
+        elif op == "next":
+            body.append(f"always @($global_clock) n{args[1]} <= {_verilog_ref(args[2])};")
+        else:
+            if op == "const":
+                constants[node] = args[1]
+                rhs = f"{width}'b{args[1]}"
+            else:
+                rhs = _verilog_expr(op, args[1:])
+            body.append(f"wire [{width - 1}:0] {name} = {rhs};")
+    if bads != 1 or monitor is None or init.keys() != states.keys():
+        raise Unsupported("ABC BTOR2 lowering requires one delayed bad property and initialized state")
+    verilog = "\n".join([f"module asiclib_checker({', '.join(ports)});", *body, "endmodule", ""])
+    return verilog, {wire: (name, width, init[wire]) for wire, (name, width) in states.items()}

@@ -5,7 +5,7 @@ import textwrap
 
 import pytest
 
-from asiclib import config, tools
+from asiclib import config, tools, yosys
 from asiclib.cli import main
 from asiclib.errors import ASIClibError
 from asiclib.inventory import classify, inventory
@@ -63,6 +63,80 @@ def test_script_recipe(tmp_path):
     for step in ("hierarchy -check -top uart_tx", "proc", "flatten -noscopeinfo",
                  "memory -nomap", "dffunmap", "write_json"):
         assert step in text
+
+
+def test_inputs_digest_tracks_transitive_includes(tmp_path):
+    inc = tmp_path / "include"
+    inc.mkdir()
+    fallback = tmp_path / "fallback"
+    fallback.mkdir()
+    src = write(tmp_path, "top.sv", '''
+        // `include "ignored.vh"
+        /* `include "ignored.vh" */
+        `include "top.vh"
+        `include "top.vh"
+        module top;
+          localparam text = "text with `include \\\"ignored.vh\\\" inside it";
+        endmodule
+    ''')
+    header = write(inc, "top.vh", '`include /* nested */ "nested.svh"\n`include "missing.vh"\n')
+    nested = write(inc, "nested.svh", '`include "top.vh"\n`define VALUE 1\n')
+    ignored = write(inc, "ignored.vh", "`define IGNORED 1\n")
+    shadowed = write(fallback, "top.vh", "`define SHADOWED 1\n")
+    design = config.from_files("top", [src], [inc, fallback])
+    digest = yosys.inputs_digest(design)
+    assert len(digest) == 64 and int(digest, 16) >= 0
+    assert yosys.inputs_digest(design) == digest
+
+    ignored.write_text("`define IGNORED 2\n", encoding="utf-8")
+    shadowed.write_text("`define SHADOWED 2\n", encoding="utf-8")
+    assert yosys.inputs_digest(design) == digest
+
+    nested.write_text('`include "top.vh"\n`define VALUE 2\n', encoding="utf-8")
+    after_nested_edit = yosys.inputs_digest(design)
+    assert after_nested_edit != digest
+
+    header.write_text(header.read_text(encoding="utf-8") + "`define HEADER 1\n", encoding="utf-8")
+    after_header_edit = yosys.inputs_digest(design)
+    assert after_header_edit != after_nested_edit
+
+    write(inc, "missing.vh", "")
+    assert yosys.inputs_digest(design) != after_header_edit
+
+
+def test_inputs_digest_tracks_effective_settings_and_design_file(tmp_path):
+    write(tmp_path, "top.sv", "module top; endmodule\n")
+    toml = '[design]\ntop = "top"\nsources = ["top.sv"]\n'
+    design_path = write(tmp_path, "design.toml", toml)
+    design = config.load(design_path)
+    effective_digest = yosys.inputs_digest(design)
+    design.defines = {"WIDTH": "8", "DEPTH": "4"}
+    changed_digest = yosys.inputs_digest(design)
+    assert changed_digest != effective_digest
+    design.defines = {"DEPTH": "4", "WIDTH": "8"}
+    assert yosys.inputs_digest(design) == changed_digest
+
+    file_digest = yosys.inputs_digest(design, str(design_path))
+    design_path.write_text(toml + "# comment-only configuration change\n", encoding="utf-8")
+    assert yosys.inputs_digest(design, design_path) != file_digest
+    assert yosys.inputs_digest(design) == changed_digest
+
+
+@pytest.mark.parametrize("kind", ["liberty", "netlist", "netlist_stimulus", "spec"])
+def test_inputs_digest_tracks_verification_files(tmp_path, kind):
+    src = write(tmp_path, "top.sv", "module top; endmodule\n")
+    verification_file = write(tmp_path, kind, "original contents\n")
+    design = config.from_files("top", [src])
+    if kind == "spec":
+        design.spec = config.SpecConfig(verification_file, "Top.correct")
+    elif kind == "netlist_stimulus":
+        design.netlist_stimulus = verification_file
+    else:
+        setattr(design, kind, [verification_file])
+    original = yosys.inputs_digest(design)
+
+    verification_file.write_text("changed contents\n", encoding="utf-8")
+    assert yosys.inputs_digest(design) != original
 
 
 @needs_yosys

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from asiclib import config, cuts, emit_lean, netlist_eq, parallel_proof, revision, tools
+from asiclib import config, cuts, emit_lean, lean_worker, netlist_eq, parallel_proof, revision, tools
 from asiclib.cli import main
 from asiclib.ir import Model, Node, Piece, Ref, Signal, StateVar
 
@@ -65,10 +65,9 @@ def _models(clause_count):
 def _compile(tmp_path, text):
     path = tmp_path / "Check.lean"
     path.write_text(text, encoding="utf-8")
-    result = tools.run([tools.require("lake"), "env", "lean", "-DwarningAsError=true", path],
-                       tools.lean_root(), timeout=120)
-    assert result.returncode == 0, result.stdout
-    assert "warning:" not in result.stdout, result.stdout
+    ok, out = lean_worker.check(path, text, module_name="Check", warning_as_error=True, timeout=120)
+    assert ok, out
+    assert "warning:" not in out, out
 
 
 @needs_lean

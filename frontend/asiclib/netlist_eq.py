@@ -816,8 +816,7 @@ def _next_keys(rtl: Model, tra: Traces) -> dict[str, object]:
     (two copies of a reset synchroniser) gets one key, so the equality between
     the copies is `a == b` with identical next cones, while an accidental
     trace match to an unrelated bit does not."""
-    widths = {v.name: v.width for v in rtl.states}
-    vsig = {v.name: "".join(row[v.name] for row in tra.rt[tra.skip:]) for v in rtl.states}
+    vsig ={v.name: "".join(row[v.name] for row in tra.rt[tra.skip:]) for v in rtl.states}
     memo: dict[str, object] = {}
 
     def piece(p) -> object:

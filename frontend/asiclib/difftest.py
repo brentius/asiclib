@@ -17,13 +17,16 @@ difference is a failure: the cycle, the output, and both values are reported.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import json
 import os
 from pathlib import Path
 import random
+import shlex
+import shutil
 import tempfile
 
-from asiclib import emit_lean, lean_worker, sim, tools
+from asiclib import emit_lean, lean_worker, sim, tools, vcd
 from asiclib.config import Design
 from asiclib.errors import ASIClibError
 from asiclib.ir import Model, Ref
@@ -38,6 +41,9 @@ class Result:
     wildcards: int = 0
     wild_outputs: set[str] = field(default_factory=set)
     mismatches: list[str] = field(default_factory=list)
+    vcd_path: str | None = None
+    testbench_path: str | None = None
+    artifact_warnings: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -48,7 +54,8 @@ class Result:
                 f"{'AGREE' if self.ok else 'DISAGREE'}"
                 f" ({self.wildcards} x/z bits on the RTL side treated as wildcards"
                 + (f", in {', '.join(sorted(self.wild_outputs))})" if self.wild_outputs else ")"))
-        return "\n".join([head] + [f"  {m}" for m in self.mismatches[:20]])
+        return "\n".join([head] + [f"  {m}" for m in self.mismatches[:20]]
+                         + vcd.artifact_lines(self.vcd_path, self.testbench_path, self.artifact_warnings))
 
 
 def stimulus(model: Model, cycles: int, seed: int, reset: str | None = None,
@@ -227,9 +234,43 @@ def run_lean(model: Model, rows: list[list[int]], work: Path, timeout: float = 9
     return [line.split()[1:] for line in output.splitlines() if line.startswith("@out")]
 
 
-def testbench(model: Model, rows: list[list[int]], top: str) -> str:
+@dataclass
+class Replay:
+    dumpfile: str
+    expected: list[list[str]] | None = None
+    checks: set[tuple[int, str]] | None = None
+    assertion_cycle: int | None = None
+    initial: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+    def start(self) -> list[str]:
+        lines = [f"    $dumpfile({json.dumps(self.dumpfile)});", "    $dumpvars(0, asiclib_tb);"]
+        for path, (width, value) in self.initial.items():
+            lines.append(f"    force dut.{path} = {width}'d{value};")
+        if self.initial:
+            lines.append("    #0;")
+            lines += [f"    release dut.{path};" for path in self.initial]
+        return lines
+
+    def sample(self, cycle: int, model: Model) -> list[str]:
+        lines = []
+        if cycle == self.assertion_cycle:
+            lines.append(f'    $display("model assertion failure expected at cycle {cycle}");')
+        if self.expected is not None and cycle < len(self.expected):
+            for (sig, _), bits in zip(model.outputs, self.expected[cycle]):
+                if self.checks is not None and (cycle, sig.name) not in self.checks:
+                    continue
+                if len(bits) != sig.width or not bits or set(bits) - {"0", "1"}:
+                    continue
+                # A known disagreement reduces to 1 even when other RTL bits are x/z.
+                lines.append(f"    if ((|({sig.origin} ^ {sig.width}'b{bits})) === 1'b1)")
+                lines.append('      $error("cycle %0d %s: expected %b, RTL %b", '
+                             f"{cycle}, {json.dumps(sig.name)}, {sig.width}'b{bits}, {sig.origin});")
+        return lines
+
+
+def testbench(model: Model, rows: list[list[int]], top: str, *, replay: Replay | None = None) -> str:
     if model.tick_fields:
-        return _testbench_multi(model, rows, top)
+        return _testbench_multi(model, rows, top, replay=replay)
     ins = [s for s in model.inputs]
     outs = [s for s, _ in model.outputs]
     decl = [f"  reg [{s.width - 1}:0] {s.origin};" for s in ins]
@@ -248,16 +289,20 @@ def testbench(model: Model, rows: list[list[int]], top: str) -> str:
         "  initial begin"]
     if clk:
         lines.append(f"    {clk} = {idle};")
-    for row in rows:
+    if replay:
+        lines += replay.start()
+    for cycle, row in enumerate(rows):
         lines.append("    #1 " + " ".join(f"{s.origin} = {s.width}'d{v};" for s, v in zip(ins, row)))
         lines.append(show)
+        if replay:
+            lines += replay.sample(cycle, model)
         # idle edge at 10n+7, active edge at 10(n+1): exactly one active edge per cycle
         lines += [f"    #2 {clk} = {idle};", f"    #3 {clk} = {active};"] if clk else ["    #5;"]
-    lines += ["    $finish;", "  end", "endmodule", ""]
+    lines += ["    #1 $finish;" if replay else "    $finish;", "  end", "endmodule", ""]
     return "\n".join(lines)
 
 
-def _testbench_multi(model: Model, rows: list[list[int]], top: str) -> str:
+def _testbench_multi(model: Model, rows: list[list[int]], top: str, *, replay: Replay | None = None) -> str:
     """Multi-clock testbench: per model step, raise exactly the clocks whose
     `tick_<clk>` input is true together, then lower them, so the simulator sees
     the same edges (in the same order of instants) as the model."""
@@ -279,9 +324,13 @@ def _testbench_multi(model: Model, rows: list[list[int]], top: str) -> str:
         f"  {top} dut ({', '.join(conns)});",
         "  initial begin"]
     lines += [f"    {c} = 0;" for c in clocks]
-    for row in rows:
+    if replay:
+        lines += replay.start()
+    for cycle, row in enumerate(rows):
         lines.append("    #1 " + " ".join(f"{s.origin} = {s.width}'d{row[tick_cols[s.name]]};" for s in ins))
         lines.append(show)
+        if replay:
+            lines += replay.sample(cycle, model)
         active = [c for c in clocks if row[ticks[c]] & 1]
         if active:
             lines.append("    #1 " + " ".join(f"{c} = 1;" for c in active))
@@ -289,8 +338,45 @@ def _testbench_multi(model: Model, rows: list[list[int]], top: str) -> str:
             lines.append("    #3;")
         else:
             lines.append("    #5;")
-    lines += ["    $finish;", "  end", "endmodule", ""]
+    lines += ["    #1 $finish;" if replay else "    $finish;", "  end", "endmodule", ""]
     return "\n".join(lines)
+
+
+def write_replay(path: Path, model: Model, rows: list[list[int]], replay: Replay,
+                 design: Design | None = None, *, formal: bool = False) -> None:
+    """Save the shared Icarus testbench with a command that can be run from any directory."""
+    flags = []
+    if design is not None:
+        sources = design.sources
+        flags += [f"-I{p.resolve().as_posix()}" for p in design.include_dirs]
+        flags += [f"-D{k}={v}" if v else f"-D{k}" for k, v in design.defines.items()]
+        synthesis = design.synthesis
+    else:
+        # Models built by the Python API still retain the Yosys elaboration script.
+        sources = []
+        synthesis = True
+        for line in model.script.splitlines():
+            if line.startswith("read_verilog -sv "):
+                tokens = shlex.split(line)
+                sources.append(Path(tokens[-1]))
+                flags += [arg for arg in tokens[2:-1] if arg.startswith(("-I", "-D"))]
+                synthesis &= "-nosynthesis" not in tokens[2:-1]
+    if formal and synthesis and not any(arg.split("=")[0] == "-DSYNTHESIS" for arg in flags):
+        flags.append("-DSYNTHESIS")
+    flags += [f"-I{p.as_posix()}" for p in dict.fromkeys(s.resolve().parent for s in sources)]
+    cmd = ["-g2012", "-s", "asiclib_tb", "-o", "replay.vvp", *flags, path.as_posix(),
+           *([s.resolve().as_posix() for s in sources] or ["rtl_sources.v"])]
+    command = shlex.join(cmd)
+    header = ["// ASIClib failure replay. Run these commands with Icarus Verilog on PATH.",
+              f"// iverilog {command}", "// vvp -n replay.vvp",
+              f"// The RTL waveform is written to {replay.dumpfile} in the current directory.",
+              "// Cycle numbers are zero-based."]
+    if replay.assertion_cycle is not None:
+        header.append("// The cycle marker comes from the model; RTL assertions report independently.")
+    if not sources:
+        header.append("// Replace rtl_sources.v with the RTL source files for the DUT.")
+    path.write_text("\n".join(header) + "\n" + testbench(model, rows, design.top if design else model.top,
+                                                            replay=replay), encoding="utf-8")
 
 
 def run_verilog(design: Design, model: Model, rows: list[list[int]], work: Path,
@@ -321,7 +407,6 @@ def zero_init_rtl(design: Design, work: Path) -> Design:
     constant set to 0 (the model's power-on state and x-choice), written back
     as Verilog for iverilog. Separates power-on `x` effects (a register with no
     reset that reaches the outputs) from real model mismatches."""
-    from dataclasses import replace
     from asiclib.yosys import _bare, _q
     if design.clock_gates or design.blackboxes:
         raise ASIClibError("--zero-init needs a design with no clock gates or blackboxes "
@@ -341,28 +426,107 @@ def zero_init_rtl(design: Design, work: Path) -> Design:
     return replace(design, sources=[out], include_dirs=[], defines={})
 
 
-def compare(model: Model, lean: list[list[str]], rtl: list[list[str]], cycles: int) -> Result:
+def _mismatch_artifacts(result: Result, model: Model, lean: list[list[str]],
+                        refs: dict[str, list[list[str]]], rows: list[list[int]] | None,
+                        workdir: str | Path | None, vcd_path: str | Path | None,
+                        design: Design | None, *, keep_rtl: bool = False,
+                        checks: set[tuple[int, str]] | None = None) -> Result:
+    if result.ok:
+        return result
+    try:
+        work = vcd.artifact_dir(workdir, "asiclib-mismatch-")
+        work.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        result.artifact_warnings.append(f"could not prepare mismatch artifact directory: {exc}")
+        return result
+
+    try:
+        path = Path(vcd_path).resolve() if vcd_path is not None else work / "mismatch.vcd"
+        if path == work / "mismatch_tb.v":
+            raise ValueError("waveform and replay must have different paths")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        outputs = [sig for sig, _ in model.outputs]
+        rtl_key = "iverilog" if "iverilog" in refs else next(iter(refs), "rtl")
+        scopes = [("lean.output", lean), ("rtl", refs.get(rtl_key, []))]
+        scopes += [(label, trace) for label, trace in refs.items() if label != rtl_key]
+        signals = [vcd.signal_var("model.input", sig) for sig in model.inputs]
+        signals += [vcd.signal_var("lean.state", sig) for sig in model.states]
+        signals += [vcd.signal_var(scope, sig) for scope, _ in scopes for sig in outputs]
+        signals += [(*vcd.signal_var("diff", sig)[:2], 1) for sig in outputs]
+        states = []
+        if rows is not None and model.states and sim.can_simulate(model):
+            try:
+                states, _ = sim.state_probe_trace(model, rows)
+            except Exception as exc:
+                result.artifact_warnings.append(f"could not simulate mismatch state trace: {exc}")
+
+        def values_at(trace, cycle, width):
+            row = trace[cycle][:width] if cycle < len(trace) else []
+            return [*row, *([None] * (width - len(row)))]
+
+        def wave_rows():
+            count = max(result.cycles, *(len(trace) for _, trace in scopes))
+            for cycle in range(count):
+                stimulus_values = values_at(rows or [], cycle, len(model.inputs))
+                state = states[cycle] if cycle < len(states) else {}
+                compared = [values_at(trace, cycle, len(outputs)) for _, trace in scopes]
+                flags = []
+                for expected, *actual in zip(*compared):
+                    if expected is None or any(value is None for value in actual):
+                        flags.append(None)
+                    else:
+                        flags.append(int(not any(_match(expected, value) for value in actual)))
+                yield [*stimulus_values, *(state.get(sig.name) for sig in model.states),
+                       *(value for trace in compared for value in trace), *flags]
+
+        vcd.write_vcd(path, signals, wave_rows(), clock=vcd.model_clock(model), negedge=model.negedge)
+        result.vcd_path = str(path)
+    except Exception as exc:
+        result.artifact_warnings.append(f"could not write mismatch VCD: {exc}")
+
+    if rows is None:
+        result.artifact_warnings.append("could not write mismatch replay: stimulus was not supplied")
+    else:
+        try:
+            if keep_rtl and design is not None:
+                source = work / "rtl_zero_init.v"
+                if design.sources[0] != source:
+                    shutil.copyfile(design.sources[0], source)
+                    design = replace(design, sources=[source])
+            path = work / "mismatch_tb.v"
+            write_replay(path, model, rows, Replay("mismatch_replay.vcd", expected=lean, checks=checks), design)
+            result.testbench_path = str(path)
+        except Exception as exc:
+            result.artifact_warnings.append(f"could not write mismatch replay: {exc}")
+    return result
+
+
+def compare(model: Model, lean: list[list[str]], rtl: list[list[str]], cycles: int, *,
+            rows: list[list[int]] | None = None, design: Design | None = None,
+            workdir: str | Path | None = None, vcd_path: str | Path | None = None,
+            keep_rtl: bool = False) -> Result:
     names = [s.name for s, _ in model.outputs]
     res = Result(cycles, names)
     if len(lean) != cycles or len(rtl) != cycles:
         res.mismatches.append(f"cycle counts differ: Lean {len(lean)}, iverilog {len(rtl)}, "
                               f"expected {cycles}")
-        return res
-    for n, (lrow, vrow) in enumerate(zip(lean, rtl)):
-        for name, lv, vv in zip(names, lrow, vrow):
-            if len(lv) != len(vv):
-                res.mismatches.append(f"cycle {n} {name}: width {len(lv)} vs {len(vv)}")
-                continue
-            bad = False
-            for lb, vb in zip(lv, vv):
-                if vb in "xXzZ":
-                    res.wildcards += 1
-                    res.wild_outputs.add(name)
-                elif lb != vb:
-                    bad = True
-            if bad:
-                res.mismatches.append(f"cycle {n} {name}: model {lv}, RTL {vv}")
-    return res
+    else:
+        for n, (lrow, vrow) in enumerate(zip(lean, rtl)):
+            for name, lv, vv in zip(names, lrow, vrow):
+                if len(lv) != len(vv):
+                    res.mismatches.append(f"cycle {n} {name}: width {len(lv)} vs {len(vv)}")
+                    continue
+                bad = False
+                for lb, vb in zip(lv, vv):
+                    if vb in "xXzZ":
+                        res.wildcards += 1
+                        res.wild_outputs.add(name)
+                    elif lb != vb:
+                        bad = True
+                if bad:
+                    res.mismatches.append(f"cycle {n} {name}: model {lv}, RTL {vv}")
+    return _mismatch_artifacts(res, model, lean, {"iverilog": rtl}, rows, workdir, vcd_path,
+                               design, keep_rtl=keep_rtl)
 
 
 def run_yosys_eval(netlist_json: Path, model: Model, rows: list[list[int]], work: Path) -> list[list[str]]:
@@ -417,7 +581,8 @@ def _match(a: str, b: str) -> bool:
 
 
 def compare_any(model: Model, lean: list[list[str]], refs: dict[str, list[list[str]]],
-                cycles: int) -> Result:
+                cycles: int, *, rows: list[list[int]] | None = None, design: Design | None = None,
+                workdir: str | Path | None = None, vcd_path: str | Path | None = None) -> Result:
     """Fail only where the model disagrees with *every* reference.
 
     Each reference has known divergences of its own (iverilog's `**` on an
@@ -426,21 +591,23 @@ def compare_any(model: Model, lean: list[list[str]], refs: dict[str, list[list[s
     accepted when at least one independent reference produces it."""
     names = [s.name for s, _ in model.outputs]
     res = Result(cycles, names)
-    for label, rows in refs.items():
-        if len(rows) != cycles:
-            res.mismatches.append(f"{label}: {len(rows)} cycles, expected {cycles}")
-    if res.mismatches or len(lean) != cycles:
-        return res
-    for n in range(cycles):
-        for k, name in enumerate(names):
-            if not any(_match(lean[n][k], rows[n][k]) for rows in refs.values()):
-                res.mismatches.append(f"cycle {n} {name}: model {lean[n][k]}, " + ", ".join(
-                    f"{label} {rows[n][k]}" for label, rows in refs.items()))
-    return res
+    checks = set()
+    for label, trace in refs.items():
+        if len(trace) != cycles:
+            res.mismatches.append(f"{label}: {len(trace)} cycles, expected {cycles}")
+    if not res.mismatches and len(lean) == cycles:
+        for n in range(cycles):
+            for k, name in enumerate(names):
+                if not any(_match(lean[n][k], trace[n][k]) for trace in refs.values()):
+                    checks.add((n, name))
+                    res.mismatches.append(f"cycle {n} {name}: model {lean[n][k]}, " + ", ".join(
+                        f"{label} {trace[n][k]}" for label, trace in refs.items()))
+    return _mismatch_artifacts(res, model, lean, refs, rows, workdir, vcd_path, design, checks=checks)
 
 
 def difftest_any(design: Design, model: Model, netlist_json: Path, cycles: int = 200,
-                 seed: int = 1, workdir: str | Path | None = None) -> Result:
+                 seed: int = 1, workdir: str | Path | None = None, *,
+                 vcd_path: str | Path | None = None) -> Result:
     """A combinational design against both iverilog and Yosys `eval` (see `compare_any`)."""
     rows = stimulus(model, cycles, seed)
     with tempfile.TemporaryDirectory(prefix="asiclib-any-") as tmp:
@@ -449,14 +616,16 @@ def difftest_any(design: Design, model: Model, netlist_json: Path, cycles: int =
         lean = run_lean(model, rows, work)
         refs = {"iverilog": run_verilog(design, model, rows, work),
                 "yosys-eval": run_yosys_eval(netlist_json, model, rows, work)}
-    return compare_any(model, lean, refs, cycles)
+    return compare_any(model, lean, refs, cycles, rows=rows, design=design,
+                       workdir=workdir, vcd_path=vcd_path)
 
 
 def difftest(design: Design, model: Model, cycles: int = 500, seed: int = 1,
              workdir: str | Path | None = None, reset_cycles: int = 2,
              rows: list[list[int]] | None = None, trace_out: str | Path | None = None,
              timeout: float = 900, zero_init: bool = False,
-             rtl_trace_out: str | Path | None = None) -> Result:
+             rtl_trace_out: str | Path | None = None, *,
+             vcd_path: str | Path | None = None) -> Result:
     """`rows` (e.g. from `read_stimulus`) replaces the random stimulus;
     `trace_out` keeps the model's output trace (see `write_trace`), and
     `rtl_trace_out` iverilog's; `zero_init` simulates `zero_init_rtl`."""
@@ -467,9 +636,9 @@ def difftest(design: Design, model: Model, cycles: int = 500, seed: int = 1,
         work = Path(workdir).resolve() if workdir else Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
 
-        def simulate_rtl() -> list[list[str]]:
+        def simulate_rtl() -> tuple[Design, list[list[str]]]:
             ref = zero_init_rtl(design, work) if zero_init else design
-            return run_verilog(ref, model, rows, work, timeout)
+            return ref, run_verilog(ref, model, rows, work, timeout)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             lean_run = pool.submit(run_lean, model, rows, work, timeout)
@@ -477,10 +646,11 @@ def difftest(design: Design, model: Model, cycles: int = 500, seed: int = 1,
             lean = lean_run.result()
             if trace_out:
                 write_trace(model, lean, trace_out)
-            rtl = rtl_run.result()
+            ref, rtl = rtl_run.result()
         if rtl_trace_out:
             write_trace(model, rtl, rtl_trace_out)
-    return compare(model, lean, rtl, cycles)
+        return compare(model, lean, rtl, cycles, rows=rows, design=ref, workdir=workdir,
+                       vcd_path=vcd_path, keep_rtl=zero_init and workdir is None)
 
 
 def _lean_state_driver(model: Model, namespace: str, probes: list[str],

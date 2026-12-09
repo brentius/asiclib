@@ -26,6 +26,9 @@ PRELOADED_IMPORTS = frozenset({
 _COMMENT = re.compile(r"/-|-/|(?=--)")
 _POOL_LIMIT = min(4, os.cpu_count() or 1)
 _CONDITION = Condition()
+# Extra `subprocess.Popen` creation flags for the Lean processes; the worker daemon sets
+# CREATE_NO_WINDOW on Windows (it has no console, so each child would otherwise open one).
+_popen_creationflags = 0
 
 
 def _pool_limit() -> int:
@@ -139,7 +142,8 @@ class _Worker:
                     proc = self._process = subprocess.Popen(
                         [str(self.executable)], cwd=self.root, env=env, stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, stderr=stderr, text=True, encoding="utf-8",
-                        errors="replace")
+                        errors="replace", **(
+                            {"creationflags": _popen_creationflags} if _popen_creationflags else {}))
                 with proc:
                     assert proc.stdin is not None and proc.stdout is not None
 
@@ -207,7 +211,28 @@ class _Pool:
 _pools: dict[Path, _Pool] = {}
 
 
+def _via_daemon(root: Path, job: dict, timeout: float) -> dict | None:
+    """The response from the opt-in persistent worker daemon (`asiclib worker start`), or
+    None when it is not usable: absent, dead, wrong token, other build, any trouble. A job
+    that timed out on the daemon raises `TimeoutExpired`, as in-process."""
+    if os.environ.get("ASICLIB_NO_DAEMON"):
+        return None
+    try:
+        from asiclib import worker_daemon
+        return worker_daemon.request(root, job, timeout)
+    except subprocess.TimeoutExpired:
+        raise
+    except Exception:  # the daemon is an optimisation, never a requirement
+        return None
+
+
 def _request(root: Path, job: dict, timeout: float) -> dict:
+    response = _via_daemon(root, job, timeout)
+    return response if response is not None else _request_local(root, job, timeout)
+
+
+def _request_local(root: Path, job: dict, timeout: float) -> dict:
+    """Run `job` on this process's own worker pool."""
     deadline = time.monotonic() + timeout
     with _CONDITION:
         pool = _pools.get(root)

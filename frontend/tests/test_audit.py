@@ -264,6 +264,66 @@ def test_vacuous_unreachable_enable(tmp_path):
 
 
 @needs_tools
+def test_vacuous_with_live_and_unreachable_assertions(tmp_path):
+    model = _model(tmp_path, "hold", HOLD_V % (
+        "    assume (d == 1'b0);\n"
+        "    assert (q == 1'b0);\n"
+        "    if (q) assert (d == 1'b0);\n"
+    ))
+    live, dead = model.asserts()
+    assert live.en == [ir.Piece(1, value=1)]
+    dead_label = dead.origin or dead.name
+
+    result = audit.check_non_vacuity(model, tmp_path / "vac")
+
+    assert not result.ok and result.status == "vacuous", result.summary
+    assert result.dead_assertions == [dead_label]
+    assert dead_label in result.summary
+
+
+def test_vacuous_with_live_and_constant_zero_assertions(tmp_path):
+    model = ir.Model("hold", "hold", "", "", None, [], [], [], [], [], checks=[
+        ir.Check("live", "assert", [ir.Piece(1, value=1)], [ir.Piece(1, value=1)], ""),
+        ir.Check("dead_one", "assert", [ir.Piece(1)], [ir.Piece(1)], "rtl.v:10"),
+        ir.Check("dead_two", "assert", [ir.Piece(1)], [ir.Piece(1)], ""),
+    ])
+
+    result = audit.check_non_vacuity(model, tmp_path / "vac")
+
+    assert not result.ok and result.status == "vacuous", result.summary
+    assert result.dead_assertions == ["rtl.v:10", "dead_two"]
+    assert all(label in result.summary for label in result.dead_assertions)
+
+
+@needs_tools
+def test_non_vacuous_with_shared_and_distinct_live_enables(tmp_path):
+    inputs = [ir.Signal("d", 1, "d"), ir.Signal("valid", 1, "valid")]
+    d = ir.Piece(1, ir.Ref("i", "d"))
+    valid = ir.Piece(1, ir.Ref("i", "valid"))
+    model = ir.Model("hold", "hold", "", "", None, inputs, [], [], [], [], checks=[
+        ir.Check("first", "assert", [d], [d], ""),
+        ir.Check("second", "assert", [d], [valid], ""),
+        ir.Check("third", "assert", [valid], [d], ""),
+    ])
+    work = tmp_path / "vac"
+
+    result = audit.check_non_vacuity(model, work)
+
+    assert result.ok and result.status == "non-vacuous", result.summary
+    assert result.dead_assertions == result.unwitnessed_assertions == []
+    assert len(list(work.glob("*.btor"))) == 3  # one trace and two enable checks
+
+
+@needs_tools
+def test_ic3_can_witness_enable_beyond_bmc_bound(tmp_path):
+    model = _model(tmp_path, "hold", HOLD_V % "    if (q) assert (d == 1'b0);\n")
+
+    result = audit.check_non_vacuity(model, tmp_path / "vac", reach_bound=0)
+
+    assert result.ok and result.status == "non-vacuous", result.log
+
+
+@needs_tools
 def test_vacuous_no_assertions(tmp_path):
     model = _model(tmp_path, "hold", HOLD_V % "")
     result = audit.check_non_vacuity(model, tmp_path / "vac")

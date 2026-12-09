@@ -73,8 +73,24 @@ asiclib inventory --top my_top -I rtl rtl/*.v           # without a design.toml
 asiclib gen examples/acc_pair/design.toml -o lean/ASIClibTest/Gen/AccPair.lean
 asiclib cuts examples/acc_pair/design.toml              # composed_eq_flat, checked by Lean
 
-# Prove embedded assertions (pono IC3 finds invariant, Lean re-proves it)
+# Prove embedded assertions (pono IC3 / ABC PDR find an invariant, Lean re-proves it).
+# On a refutation, open the reported cex.vcd in GTKWave/Surfer or run cex_tb.v under Icarus;
+# --vcd PATH picks the waveform location (difftest mismatches get mismatch.vcd the same way).
 asiclib prove examples/rr_arbiter/design.toml
+
+# Search embedded covers; raw witnesses and VCDs land in .asiclib/covers (--json for structured output)
+asiclib cover examples/rr_arbiter/design.toml --bound 40
+
+# Generic safety obligations nobody wrote: memory addresses in range, unique-case
+# one-hot selects, FSM unreachable states and deadlocks ([safety] in design.toml)
+asiclib safety examples/rr_arbiter/design.toml
+
+# Re-runs of `check` reuse cached PASS results for byte-identical inputs (--no-cache to bypass);
+# --sarif writes findings for GitHub Code Scanning
+asiclib check examples/rr_arbiter/design.toml --sarif out/asiclib.sarif
+
+# Optional: keep a warm Lean worker between CLI runs (falls back silently when absent)
+asiclib worker start; asiclib worker status; asiclib worker stop
 
 # Prove RTL equivalent to its gate-level netlist, or to the exported Lean model
 asiclib netlist examples/uart_tx/design.toml

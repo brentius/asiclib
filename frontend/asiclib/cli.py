@@ -13,6 +13,10 @@
     asiclib rtl-equiv design.toml          prove the Lean model equal to the elaborated RTL
     asiclib spec design.toml               check and audit the [spec] Lean theorem
     asiclib prove design.toml [-o MInv.lean]  prove the embedded assertions (IC3 + Lean)
+    asiclib cover design.toml [--bound K]   search for witnesses for embedded covers
+    asiclib safety design.toml             generic checks: memory addresses, unique cases, FSMs
+    asiclib check design.toml --sarif out.sarif   also write SARIF 2.1.0 (GitHub Code Scanning)
+    asiclib worker start|stop|status       opt-in persistent Lean worker (skips the cold start)
     asiclib difftest design.toml           the model against iverilog, random stimulus
 """
 
@@ -242,7 +246,7 @@ def cmd_prove(args) -> int:
     if args.cuts:
         return _prove_cuts(args, design)
     model = ir.build(elaborate(dataclasses.replace(design, cuts=[]), args.workdir), design, args.name)
-    result = invariant.prove(model, args.workdir, args.timeout)
+    result = invariant.prove(model, args.workdir, args.timeout, design=design, vcd_path=args.vcd)
     print(result.render())
     if result.ok and args.output:
         out = Path(args.output)
@@ -257,11 +261,60 @@ def cmd_prove(args) -> int:
     return 0 if result.ok else 1
 
 
+def cmd_cover(args) -> int:
+    from asiclib import cover, ir
+    design = dataclasses.replace(_design(args), cuts=[])
+    work = Path(args.workdir) if args.workdir else Path(args.design).resolve().parent / ".asiclib" / "covers"
+    model = ir.build(elaborate(design, work), design)
+    results = cover.run(model, work, args.bound, args.timeout)
+    if args.json:
+        print(json.dumps([result.as_dict() for result in results], indent=2))
+    else:
+        for result in results:
+            print(result.render())
+        if not results:
+            print("No embedded covers")
+    return int(any(result.status == "error" for result in results))
+
+
+def cmd_safety(args) -> int:
+    from asiclib import ir, safety
+    design = dataclasses.replace(_design(args), cuts=[])
+    base = Path(args.design).resolve().parent if args.design else Path.cwd()
+    work = Path(args.workdir) if args.workdir else base / ".asiclib" / "safety"
+    opts = dataclasses.replace(getattr(design, "safety", None) or safety.Options())
+    opts.fsm = opts.fsm + (args.fsm or [])
+    opts.pmux_full = opts.pmux_full + (args.pmux_full or [])
+    opts.pmux_unique = opts.pmux_unique + (args.pmux_unique or [])
+    opts.fsm_terminal = dict(opts.fsm_terminal)
+    for item in args.terminal or []:
+        reg, _, values = item.partition("=")
+        try:
+            opts.fsm_terminal.setdefault(reg, []).extend(int(v, 0) for v in values.split(",") if v)
+        except ValueError:
+            raise ASIClibError(f"--terminal {item!r}: expected REG=VALUE[,VALUE...]") from None
+    for flag in ("memory", "pmux"):
+        if getattr(args, f"no_{flag}"):
+            setattr(opts, flag, False)
+    if args.no_fsm_detect:
+        opts.fsm_detect = False
+    for key in ("bound", "timeout"):
+        if getattr(args, key) is not None:
+            setattr(opts, key, getattr(args, key))
+    safety.parse_options({k: v for k, v in dataclasses.asdict(opts).items()})  # validate the merge
+    netlist = elaborate(design, work / "yosys")
+    model = ir.build(netlist, design)
+    result = safety.run(model, work, opts, netlist=netlist, design=design)
+    print(json.dumps(result.as_dict(), indent=2) if args.json else result.render())
+    return 0 if result.ok else 1
+
+
 def cmd_check(args) -> int:
     from asiclib import check
     try:
         work = Path(args.workdir or Path(args.design).resolve().parent / ".asiclib")
-        report = check.run(args.design, work, args.only, echo=print if not args.json else None)
+        report = check.run(args.design, work, args.only, echo=print if not args.json else None,
+                           no_cache=args.no_cache, cache_dir=args.cache_dir)
     except OSError as exc:
         raise ASIClibError(f"could not prepare check: {exc}") from exc
     out = Path(args.report) if args.report else work / "report"
@@ -269,13 +322,65 @@ def cmd_check(args) -> int:
         j, m = check.write(report, out)
     except OSError as exc:
         raise ASIClibError(f"could not write check reports: {exc}") from exc
+    sarif_out = None
+    if args.sarif:
+        # Debug/CI output: it never changes the verdict, and a failure to write it is an error of its own.
+        from asiclib import sarif
+        try:
+            sarif_out = sarif.write(report, config.load(args.design), args.sarif)
+        except OSError as exc:
+            raise ASIClibError(f"could not write SARIF: {exc}") from exc
     if args.json:
         print(json.dumps(report.to_json(), indent=2))
     else:
         print()
         print(report.render())
         print(f"report: {m} ({j.name})")
+        if sarif_out:
+            print(f"sarif: {sarif_out}")
     return 0 if report.ok else 1
+
+
+def cmd_worker(args) -> int:
+    from asiclib import worker_daemon
+    root = tools.lean_root().resolve()
+    if args.action == "start":
+        info, started = worker_daemon.start(root, workers=args.workers, idle_timeout=args.idle_timeout)
+        print(f"worker daemon {'started' if started else 'already running'}: pid {info['pid']}, "
+              f"port {info['port']}, up to {info['worker_limit']} Lean workers, "
+              f"idle timeout {info['idle_timeout']:g} s")
+        return 0
+    if args.action == "stop":
+        stopped = worker_daemon.stop(root)
+        print("worker daemon stopped" if stopped else "no worker daemon running")
+        return 0
+    info = worker_daemon.status(root)
+    if args.json:
+        info.pop("token", None)
+        print(json.dumps(info, indent=2))
+    elif info["running"]:
+        print(f"worker daemon running: pid {info['pid']}, port {info['port']}, "
+              f"{info['workers']}/{info['worker_limit']} workers ({info['idle_workers']} idle), "
+              f"{info['served']} requests served, up {info['uptime']:.0f} s, "
+              f"idle {info['idle_seconds']:.0f} s of {info['idle_timeout']:g} s"
+              + ("" if info["current"] else "; STALE build, clients ignore it (run `asiclib worker start`)"))
+    else:
+        print("worker daemon not running" + (" (stale state file)" if info.get("stale") else ""))
+    return 0 if info["running"] else 1
+
+
+def cmd_cache(args) -> int:
+    from asiclib import cache
+    store = cache.ResultCache(cache.directory(args.workdir, args.cache_dir))
+    try:
+        if args.cache_command == "clear":
+            print(f"Cleared {store.clear()} entries from {store.path}")
+        else:
+            sizes = [entry.stat().st_size for entry in store.entries()]
+            print(f"{store.path}: {len(sizes)} entries, {sum(sizes)} bytes")
+    except OSError as exc:
+        raise ASIClibError(f"could not {args.cache_command} cache at {store.path}: {exc}") from exc
+    return 0
 
 
 def cmd_difftest(args) -> int:
@@ -289,7 +394,7 @@ def cmd_difftest(args) -> int:
     rows = difftest.read_stimulus(model, args.stimulus) if args.stimulus else None
     result = difftest.difftest(design, model, args.cycles, args.seed, args.workdir, args.reset_cycles,
                                rows=rows, trace_out=args.trace, timeout=args.timeout,
-                               zero_init=args.zero_init, rtl_trace_out=args.rtl_trace)
+                               zero_init=args.zero_init, rtl_trace_out=args.rtl_trace, vcd_path=args.vcd)
     src = f"stimulus {args.stimulus}" if args.stimulus else f"seed {args.seed}"
     print(f"difftest {model.top} ({src}): {result.render()}")
     return 0 if result.ok else 1
@@ -382,7 +487,35 @@ def main(argv: list[str] | None = None) -> int:
                    help="prove each cut's own assertions and the contracts between cuts "
                         "(with -o M.lean: write MCut<Sub>Inv.lean and MCutContracts.lean)")
     p.add_argument("--workdir", help="keep the BTOR2, the checker's log and the Lean bundle here")
+    p.add_argument("--vcd", help="where to write the counterexample VCD for a flat proof")
     p.set_defaults(func=cmd_prove)
+
+    from asiclib.cover import DEFAULT_BOUND
+
+    p = sub.add_parser("cover", help="search for bounded reachability witnesses for embedded covers")
+    _add_design_args(p)
+    p.add_argument("--bound", type=int, default=DEFAULT_BOUND, help="last cycle to search, starting at cycle zero")
+    p.add_argument("--timeout", type=float, default=60, help="seconds per cover per solver")
+    p.add_argument("--workdir", help="keep solver inputs and witness files here (default .asiclib/covers)")
+    p.add_argument("--json", action="store_true", help="print cover results as JSON")
+    p.set_defaults(func=cmd_cover)
+
+    p = sub.add_parser("safety", help="generic safety checks: memory addresses, unique cases, FSM health")
+    _add_design_args(p)
+    p.add_argument("--fsm", action="append", metavar="REG", help="also treat REG as an FSM state register")
+    p.add_argument("--terminal", action="append", metavar="REG=V[,V]", help="FSM states allowed to be stuck")
+    p.add_argument("--pmux-full", action="append", metavar="FILE:LINE",
+                   help="the case statement at FILE:LINE must always match an item")
+    p.add_argument("--pmux-unique", action="append", metavar="FILE:LINE",
+                   help="the case statement at FILE:LINE matches at most one item (without `unique`)")
+    p.add_argument("--no-memory", action="store_true", help="skip memory address checks")
+    p.add_argument("--no-pmux", action="store_true", help="skip case select checks")
+    p.add_argument("--no-fsm-detect", action="store_true", help="only check FSMs given with --fsm")
+    p.add_argument("--bound", type=int, help="cycles for the FSM state reachability search")
+    p.add_argument("--timeout", type=float, help="seconds per proof")
+    p.add_argument("--workdir", help="keep proofs, witnesses and VCDs here (default .asiclib/safety)")
+    p.add_argument("--json", action="store_true", help="print the results as JSON")
+    p.set_defaults(func=cmd_safety)
 
     p = sub.add_parser("check", help="run every step that applies to a design and write a report")
     p.add_argument("design", help="design.toml")
@@ -390,8 +523,28 @@ def main(argv: list[str] | None = None) -> int:
                    help="run only this step (repeatable; inventory and model always run)")
     p.add_argument("--report", help="directory for report.md and report.json (default <workdir>/report)")
     p.add_argument("--json", action="store_true", help="print the report as JSON")
+    p.add_argument("--sarif", metavar="PATH", help="also write SARIF 2.1.0 findings here (GitHub Code Scanning)")
     p.add_argument("--workdir", help="keep the tools' files here (default .asiclib next to the design.toml)")
+    p.add_argument("--no-cache", action="store_true", help="run checks without reading or writing cached results")
+    p.add_argument("--cache-dir", help="store cached results here (default <workdir>/cache)")
     p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("cache", help="inspect or clear cached check results")
+    cache_commands = p.add_subparsers(dest="cache_command", required=True)
+    for command, help_text in (("info", "show where and how many results are cached"),
+                               ("clear", "remove cached check results")):
+        action = cache_commands.add_parser(command, help=help_text)
+        action.add_argument("--workdir", default=".asiclib", help="work directory (default .asiclib in the current directory)")
+        action.add_argument("--cache-dir", help="cache directory (default <workdir>/cache)")
+        action.set_defaults(func=cmd_cache)
+
+    p = sub.add_parser("worker", help="opt-in persistent Lean worker daemon (skips the cold start)")
+    p.add_argument("action", choices=("start", "stop", "status"))
+    p.add_argument("--workers", type=int, help="Lean processes the daemon may run (start; default min(4, CPUs))")
+    p.add_argument("--idle-timeout", type=float, default=1800.0,
+                   help="seconds without requests before the daemon exits; 0 never (start; default 1800)")
+    p.add_argument("--json", action="store_true", help="print the status as JSON (status)")
+    p.set_defaults(func=cmd_worker)
 
     p = sub.add_parser("difftest", help="compare the generated model with iverilog on random stimulus")
     _add_design_args(p)
@@ -403,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
                                       "cycle) instead of random stimulus")
     p.add_argument("--trace", help="write the model's output trace here")
     p.add_argument("--rtl-trace", help="write iverilog's output trace here")
+    p.add_argument("--vcd", help="where to write the VCD on a mismatch")
     p.add_argument("--zero-init", action="store_true",
                    help="simulate the RTL with every register and memory starting at 0, as the model does "
                         "(separates power-on x effects from model mismatches)")

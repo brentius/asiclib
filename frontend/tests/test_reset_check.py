@@ -6,6 +6,7 @@ These run Yosys and Lean, so they are skipped when a tool is missing.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -182,3 +183,66 @@ skip = ["difftest", "prove", "interfaces", "cuts", "netlist", "equiv"]
 
 def test_reset_is_a_config_step():
     assert "reset" in config.STEPS
+
+
+INIT_V = """
+module inits (input clk, input rst, input [3:0] d,
+              output reg [3:0] q, output reg [3:0] warm, output reg [3:0] cold);
+  initial warm = 4'h9;
+  always @(posedge clk) if (rst) q <= 4'h1; else q <= d;
+  always @(posedge clk) warm <= d;   // no reset, but a Verilog initial value
+  always @(posedge clk) cold <= d;   // no reset and no initial value
+endmodule
+"""
+
+
+@needs_yosys
+def test_has_init_tracks_verilog_initial_values(tmp_path):
+    design = _design(tmp_path, "inits", INIT_V, reset="rst", reset_active_low=False)
+    model = _model(tmp_path, design)
+    by = {v.name: v for v in model.states}
+    assert by["warm"].has_init and by["warm"].init == 9
+    assert not by["cold"].has_init and not by["q"].has_init
+
+
+@needs_yosys
+def test_unreset_uninit_registers_are_warned(tmp_path):
+    design = _design(tmp_path, "inits", INIT_V, reset="rst", reset_active_low=False)
+    model = _model(tmp_path, design)
+    reset = reset_check.find_reset(model, design)
+    analysis = reset_check.analyse(model, reset, False, 2)
+    assert {v.name for v in analysis.not_reset} == {"warm", "cold"}
+    assert [v.name for v in analysis.unreset_uninit] == ["cold"]
+    [warning] = reset_check.unreset_init_warnings(model, analysis)
+    assert "not reset by [reset]" in warning and warning.endswith(": cold")
+    # without a [reset], every register lacking an initial value is flagged
+    [warning] = reset_check.unreset_init_warnings(model)
+    assert "no [reset] declared" in warning and "(8 bits)" in warning
+    assert set(warning.rsplit(": ", 1)[1].split(", ")) == {"q", "cold"}
+    summary = reset_check.ResetResult(True, analysis, 0.0, "").summary()
+    assert "4 of 12 register bits reset to constants in 2 cycles" in summary
+    assert "not reset: " in summary and "warm" in summary and "cold" in summary
+    assert "warning: 1 unreset register(s) have no Verilog init" in summary
+
+
+def _var(name, width=4, **kw):
+    return ir.StateVar(name, width, name, **kw)
+
+
+def test_unreset_init_warnings_without_tools():
+    model = SimpleNamespace(states=[_var("a"), _var("b", has_init=True),
+                                    _var("_phase_slow", 2, aux=True, has_init=True)])
+    [warning] = reset_check.unreset_init_warnings(model)
+    assert warning.startswith("1 register(s) (4 bits) have no [reset] declared") and warning.endswith(": a")
+    every = reset_check.Analysis([], [], 8, 8, 2)
+    assert reset_check.unreset_init_warnings(model, every) == []
+    assert "warning" not in reset_check.ResetResult(True, every, 0.0, "").summary()
+    partial = reset_check.Analysis([], [model.states[0]], 8, 4, 2, [model.states[0]])
+    assert reset_check.unreset_init_warnings(model, partial)[0].endswith(": a")
+    assert reset_check.ResetResult(True, partial, 0.0, "").summary().endswith(
+        "; not reset: a; warning: 1 unreset register(s) have no Verilog init and default to 0 at power-on")
+    assert reset_check.unreset_init_warnings(SimpleNamespace(states=[_var("b", has_init=True)])) == []
+
+
+def test_state_var_has_init_defaults_false():
+    assert _var("x").has_init is False

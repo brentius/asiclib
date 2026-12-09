@@ -201,7 +201,7 @@ def fuzz_module(seed: int, n_inputs: int = 8, n_outputs: int = 40) -> str:
         s = rng.random() < 0.5
         ports.append(f"output {'signed ' if s else ''}[{w - 1}:0] y{j}")
         assigns.append(f"  assign y{j} = {operand(2)};")
-    return f"module fuzz (\n  " + ",\n  ".join(ports) + "\n);\n" + "\n".join(assigns) + "\nendmodule\n"
+    return "module fuzz (\n  " + ",\n  ".join(ports) + "\n);\n" + "\n".join(assigns) + "\nendmodule\n"
 
 
 @needs_tools

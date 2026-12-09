@@ -176,3 +176,78 @@ def test_internal_assume_is_an_obligation(tmp_path):
     assert [c.internal for c in model.checks] == [True]
     assert model.asserts() and not model.assumes()
     assert invariant.prove(model, tmp_path / "w").status == "refuted"
+
+
+def test_btormc_counterexample_matches_pono_depth(tmp_path, monkeypatch):
+    if any(tools.find(t) is None for t in ("yosys", "btormc", "pono")):
+        pytest.skip("needs yosys, btormc and pono")
+    model = _model(tmp_path, "hold", ASSUME_V % "")
+    (tmp_path / "model.btor").write_text(invariant.btor.emit(model), encoding="utf-8")
+    for engine in ("btormc", "pono"):
+        monkeypatch.setattr(invariant, "BMC_ENGINES", (engine,))
+        witness = invariant.counterexample(model, tmp_path, bound=2)
+        assert "sat\nb0" in witness
+        assert {"@0", "@1", "@2"} <= set(witness.splitlines())
+        assert "@3" not in witness.splitlines()
+
+
+@pytest.mark.parametrize(("constrained", "corrupt"), [(False, False), (True, False), (False, True)])
+def test_abc_pdr_invariant_reproves_in_lean(tmp_path, monkeypatch, constrained, corrupt):
+    if any(tools.find(t) is None for t in ("yosys", "yosys-abc", "lake")):
+        pytest.skip("needs yosys, yosys-abc and lake")
+    text = """
+module hold(input clk, input [1:0] d, output reg [1:0] r);
+  initial r = 2'd1;
+  always @(posedge clk) r <= %s;
+  always @* begin
+    %s
+    assert (r != 2'd3);
+  end
+endmodule
+"""
+    text %= ("d", "assume (d != 2'd3);") if constrained else ("r == 2'd2 ? 2'd0 : r + 2'd1", "")
+    model = _model(tmp_path, "hold", text, clock="clk")
+    original = invariant.run_checker
+    monkeypatch.setattr(invariant, "run_checker",
+                        lambda model, work, timeout: original(model, work, timeout, engines=("abc-pdr",)))
+    if corrupt:
+        run = tools.run
+
+        def remove_clauses(command, cwd, **kwargs):
+            result = run(command, cwd, **kwargs)
+            pla = cwd / "inv.pla"
+            if command[0] == tools.find("yosys-abc") and pla.exists():
+                fields = [line for line in pla.read_text(encoding="utf-8").splitlines() if line.startswith(".")]
+                pla.write_text("\n".join(".p 0" if line.startswith(".p ") else line for line in fields),
+                               encoding="utf-8")
+            return result
+
+        monkeypatch.setattr(tools, "run", remove_clauses)
+    result = invariant.prove(model, tmp_path / "w", timeout=15, check_vacuity=False)
+    if corrupt:
+        assert result.status == "lean-failed", result.render()
+        assert result.invariant == "true"
+        return
+    assert result.ok, result.render()
+    assert result.engine == "abc-pdr"
+    assert "theorem inv_step" in result.lean_text
+    assert "extractLsb'" in result.lean_text
+
+
+def test_abc_pdr_declines_when_yosys_latch_mapping_is_missing(tmp_path, monkeypatch):
+    if any(tools.find(t) is None for t in ("yosys", "yosys-abc")):
+        pytest.skip("needs yosys and yosys-abc")
+    model = _model(tmp_path, "hold", ASSUME_V % "assume (d != 2'd3);")
+    run = tools.run
+
+    def drop_latch_map(command, cwd, **kwargs):
+        result = run(command, cwd, **kwargs)
+        vmap = cwd / "design.vmap"
+        if command[0] == tools.find("yosys") and vmap.exists():
+            vmap.write_text("", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(tools, "run", drop_latch_map)
+    result = invariant.run_checker(model, tmp_path, timeout=15, engines=("abc-pdr",))
+    assert result.status == "unknown", result.log
+    assert "latch map" in result.log

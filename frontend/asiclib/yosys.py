@@ -19,10 +19,12 @@ so a generated model always names the exact netlist it came from:
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections import deque
+from dataclasses import asdict, replace
 import hashlib
 import json
 import re
+from os.path import relpath
 from pathlib import Path
 import tempfile
 
@@ -96,6 +98,85 @@ def source_digest(design: Design) -> str:
     for source in design.sources:
         digest.update(source.name.encode() + b"\0" + hashlib.sha256(source.read_bytes()).digest())
     return digest.hexdigest()
+
+
+# Consume comments and strings as whole tokens so their contents cannot be
+# mistaken for directives. Only a literal include filename is captured.
+_VERILOG_INCLUDE = re.compile(
+    r'//[^\r\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\])*"'
+    r'|`include(?:\s|/\*(?:(?!\*/).)*\*/)*"([^"\r\n]+)"', re.DOTALL,
+)
+
+
+def inputs_digest(design: Design, design_path: str | Path | None = None) -> str:
+    """Hash effective verification settings and the files they use.
+
+    Follow literal RTL includes in source order, scanning each resolved header
+    once. Keep unresolved include names in the digest for incomplete trees.
+    """
+    def path_name(path: Path) -> str:
+        try:
+            return Path(relpath(path, design.root)).as_posix()
+        except ValueError:  # Paths on different Windows drives have no relative form.
+            return path.as_posix()
+
+    def file_record(path: Path, data: bytes | None = None) -> tuple[str, str]:
+        if data is None:
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256")
+        else:
+            digest = hashlib.sha256(data)
+        return path_name(path), digest.hexdigest()
+
+    sources = []
+    pending = deque()
+    for source in design.sources:
+        data = source.read_bytes()
+        sources.append(file_record(source, data))
+        pending.append((source, data))
+
+    seen = {source.resolve() for source in design.sources}
+    includes = []
+    unresolved = []
+    while pending:
+        path, data = pending.popleft()
+        for token in _VERILOG_INCLUDE.finditer(data.decode("utf-8", errors="replace")):
+            filename = token.group(1)
+            if filename is None:
+                continue
+            candidates = (directory / filename for directory in (path.parent, *design.include_dirs))
+            header = next((candidate for candidate in candidates if candidate.is_file()), None)
+            if header is None:
+                unresolved.append((path_name(path), filename))
+                continue
+            resolved = header.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                header_data = header.read_bytes()
+                includes.append(file_record(header, header_data))
+                pending.append((header, header_data))
+
+    settings = asdict(design)
+    for key in ("root", "sources", "liberty", "netlist"):
+        del settings[key]
+    payload = {
+        "settings": settings,
+        "sources": sources,
+        "includes": includes,
+        "unresolved_includes": unresolved,
+        "liberty": [file_record(path) for path in design.liberty],
+        "netlist": [file_record(path) for path in design.netlist],
+    }
+    optional_files = {
+        "design_file": Path(design_path) if design_path is not None else None,
+        "netlist_stimulus": design.netlist_stimulus,
+        "spec_file": design.spec.file if design.spec is not None else None,
+    }
+    for key, path in optional_files.items():
+        if path is not None and path.is_file():
+            payload[key] = file_record(path)
+    canonical = json.dumps(payload, default=path_name, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def check_log(text: str) -> None:

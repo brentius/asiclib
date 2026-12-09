@@ -2,6 +2,7 @@
 
 import json
 from subprocess import TimeoutExpired
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,10 +50,10 @@ def test_check_json_report_and_step_selection(design_file, net, tmp_path, capsys
     steps = report["steps"]
     assert [(s["name"], s["status"]) for s in steps] == [
         ("inventory", "PASS"), ("model", "PASS"), ("difftest", "SKIP"),
-        ("rtl_equiv", "SKIP"), ("reset", "SKIP"), ("prove", "SKIP"), ("interfaces", "SKIP"),
-        ("cuts", "SKIP"), ("netlist", "SKIP"), ("equiv", "SKIP"), ("spec", "SKIP"),
+        ("rtl_equiv", "SKIP"), ("reset", "SKIP"), ("prove", "SKIP"), ("covers", "SKIP"), ("safety", "SKIP"),
+        ("interfaces", "SKIP"), ("cuts", "SKIP"), ("netlist", "SKIP"), ("equiv", "SKIP"), ("spec", "SKIP"),
     ]
-    assert [steps[i]["summary"] for i in (2, 3, 4, 8, 10)] == [
+    assert [steps[i]["summary"] for i in (2, 3, 4, 10, 12)] == [
         "not selected", "not selected", "[check] skip", "no [netlist] declared", "not selected",
     ]
     assert all(isinstance(s["summary"], str) and isinstance(s["log"], str)
@@ -177,7 +178,7 @@ def test_vacuous_prove_fails_check(design_file, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(tools, "version", lambda *_: None)
     monkeypatch.setattr(
         invariant, "prove",
-        lambda model, work, timeout=600: invariant.ProveResult(
+        lambda model, work, timeout=600, design=None: invariant.ProveResult(
             "vacuous", "mbic3", None, None, 0.1, "constant-0 enable", vacuity="constant-0 enable"))
     assert main(["check", str(design_file), "--only", "prove", "--json"]) == 1
     report = json.loads(capsys.readouterr().out)
@@ -185,3 +186,157 @@ def test_vacuous_prove_fails_check(design_file, monkeypatch, tmp_path, capsys):
     step = next(s for s in report["steps"] if s["name"] == "prove")
     assert step["status"] == "FAIL"
     assert step["summary"].startswith("VACUOUS:")
+
+
+def test_refuted_prove_reports_debug_artifacts(design_file, monkeypatch, tmp_path, capsys):
+    data = {"modules": {"t": {
+        "ports": {"a": {"direction": "input", "bits": [2]}, "q": {"direction": "output", "bits": [2]}},
+        "cells": {"chk": {"type": "$assert", "connections": {"EN": ["1"], "A": [2]}}},
+    }}}
+    monkeypatch.setattr(yosys, "elaborate", lambda *_: Netlist.from_json(data, top="t", digest="b" * 64))
+    monkeypatch.setattr(tools, "version", lambda *_: None)
+    seen = {}
+
+    def fake_prove(model, work, timeout=600, design=None):
+        seen["design"] = design
+        return invariant.ProveResult("refuted", "btormc", None, None, 0.1, "sat", vcd_path="w/cex.vcd",
+                                     testbench_path="w/cex_tb.v", artifact_warnings=["replay note"])
+    monkeypatch.setattr(invariant, "prove", fake_prove)
+    out = tmp_path / "reports"
+    assert main(["check", str(design_file), "--only", "prove", "--report", str(out), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    step = next(s for s in report["steps"] if s["name"] == "prove")
+    assert step["status"] == "FAIL"
+    assert (step["vcd_path"], step["testbench_path"]) == ("w/cex.vcd", "w/cex_tb.v")
+    assert step["artifact_warnings"] == ["replay note"]
+    assert seen["design"] is not None and seen["design"].top == "t"
+    md = (out / "report.md").read_text(encoding="utf-8")
+    assert "waveform: `w/cex.vcd`" in md and "replay testbench: `w/cex_tb.v`" in md
+
+
+def _bb_netlist(digest="c" * 64):
+    """`t` instantiates the blackbox `bb`: `q = bb(a)`."""
+    data = {"modules": {
+        "t": {"ports": {"a": {"direction": "input", "bits": [2]},
+                        "q": {"direction": "output", "bits": [3]}},
+              "cells": {"u_bb": {"type": "bb", "connections": {"A": [2], "Y": [3]},
+                                 "port_directions": {"A": "input", "Y": "output"}}}},
+        "bb": {"attributes": {"blackbox": "00000000000000000000000000000001"},
+               "ports": {"A": {"direction": "input", "bits": [2]},
+                         "Y": {"direction": "output", "bits": [3]}}},
+    }}
+    return Netlist.from_json(data, top="t", digest=digest)
+
+
+@pytest.fixture
+def bb_design(design_file, monkeypatch):
+    monkeypatch.setattr(yosys, "elaborate", lambda *_: _bb_netlist())
+    monkeypatch.setattr(tools, "version", lambda *_: None)
+    return design_file
+
+
+def test_declared_blackbox_passes_inventory_and_runs_netlist(bb_design, monkeypatch, tmp_path, capsys):
+    with bb_design.open("a", encoding="utf-8") as f:
+        f.write('\n[blackboxes]\nmodules = ["bb"]\n'
+                '\n[netlist]\nsources = ["t.v"]\nliberty = ["demo.lib"]\n')
+    bb_design.with_name("demo.lib").touch()
+    seen = {}
+
+    def fake_netlist_prove(design, work):
+        seen["blackboxes"] = list(design.blackboxes)
+        r = SimpleNamespace(ok=True, render=lambda: "rtl_eq_netlist: PROVED", seconds=0.1,
+                            notes="", log="", axioms=["propext"])
+        return [], r
+
+    monkeypatch.setattr(netlist_eq, "prove", fake_netlist_prove)
+    out = tmp_path / "reports"
+    assert main(["check", str(bb_design), "--report", str(out), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    by = {s["name"]: s for s in report["steps"]}
+    assert [s["name"] for s in report["steps"]] == [
+        "inventory", "model", "difftest", "rtl_equiv", "reset", "prove", "covers", "safety", "interfaces",
+        "cuts", "netlist", "equiv", "spec"]
+    assert by["inventory"]["status"] == "PASS"
+    assert "1 declared blackbox instance: bb x1" in by["inventory"]["summary"]
+    assert by["model"]["status"] == "PASS"
+    assert by["difftest"] == {**by["difftest"], "status": "SKIP",
+                              "summary": "not supported with declared blackboxes"}
+    assert by["rtl_equiv"]["status"] == "SKIP"
+    assert by["netlist"]["status"] == "PASS" and by["netlist"]["axioms"] == ["propext"]
+    assert seen["blackboxes"] == ["bb"]
+    inventory_txt = (bb_design.parent / ".asiclib" / "inventory.txt").read_text(encoding="utf-8")
+    assert "declared blackbox bb: x1" in inventory_txt
+
+
+def test_undeclared_blackbox_still_fails_inventory(bb_design, capsys):
+    assert main(["check", str(bb_design), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False
+    assert [(s["name"], s["status"]) for s in report["steps"]] == [("inventory", "FAIL")]
+    assert "blackbox bb x1: needs a declared contract" in report["steps"][0]["log"]
+
+
+def test_inventory_json_lists_declared_blackboxes(design_file):
+    from asiclib import config
+    from asiclib.inventory import inventory
+    design = config.load(design_file)
+    design.blackboxes = ["bb"]
+    inv = inventory(_bb_netlist(), design)
+    assert inv.issues == []
+    assert inv.declared_blackboxes == {"bb": 1}
+    assert inv.to_json()["modules"][0]["declared_blackboxes"] == {"bb": 1}
+    undeclared = inventory(_bb_netlist())
+    assert undeclared.declared_blackboxes == {}
+    assert any("needs a declared contract" in i for i in undeclared.issues)
+
+
+def test_inputs_sha256_in_reports(design_file, net, monkeypatch, tmp_path, capsys):
+    calls = []
+
+    def fake_digest(design, design_path=None):
+        calls.append(design_path)
+        return "d" * 64
+
+    monkeypatch.setattr(yosys, "inputs_digest", fake_digest, raising=False)
+    out = tmp_path / "reports"
+    assert main(["check", str(design_file), "--only", "reset", "--report", str(out), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["inputs_sha256"] == "d" * 64
+    assert report["source_sha256"] == "a" * 64
+    assert calls and str(calls[0]) == str(design_file)
+    assert f"- inputs sha256: `{'d' * 64}`" in (out / "report.md").read_text(encoding="utf-8")
+
+
+def _dff_netlist(init: str | None):
+    """`q <= d` on `clk`, with no reset; `init` is the Verilog initial value, if any."""
+    q_attrs = {"init": init} if init is not None else {}
+    data = {"modules": {"t": {
+        "ports": {"clk": {"direction": "input", "bits": [2]}, "d": {"direction": "input", "bits": [3]},
+                  "q": {"direction": "output", "bits": [4]}},
+        "cells": {"ff": {"type": "$dff", "parameters": {"WIDTH": 1, "CLK_POLARITY": 1},
+                         "connections": {"CLK": [2], "D": [3], "Q": [4]}}},
+        "netnames": {"q": {"bits": [4], "attributes": q_attrs}},
+    }}}
+    return Netlist.from_json(data, top="t", digest="e" * 64)
+
+
+@pytest.mark.parametrize("init", [None, "1"])
+def test_unreset_init_warning_does_not_fail(design_file, monkeypatch, tmp_path, capsys, init):
+    design_file.write_text('[design]\ntop = "t"\nsources = ["t.v"]\n\n[clock]\nport = "clk"\n',
+                           encoding="utf-8")
+    monkeypatch.setattr(yosys, "elaborate", lambda *_: _dff_netlist(init))
+    monkeypatch.setattr(tools, "version", lambda *_: None)
+    out = tmp_path / "reports"
+    assert main(["check", str(design_file), "--only", "reset", "--report", str(out), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    md = (out / "report.md").read_text(encoding="utf-8")
+    if init is None:
+        assert len(report["warnings"]) == 1
+        warning = report["warnings"][0]
+        assert "no [reset] declared and no Verilog initial value" in warning and warning.endswith(": q")
+        assert "## Warnings" in md and warning in md
+    else:
+        assert report["warnings"] == []
+        assert "## Warnings" not in md

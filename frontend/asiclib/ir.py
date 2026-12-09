@@ -43,7 +43,7 @@ import re
 
 from asiclib.config import Design, resolve_clock_relations
 from asiclib.errors import ASIClibError, Unsupported
-from asiclib.netlist import Bit, Cell, Module, Netlist, coarsen, param_int
+from asiclib.netlist import Bit, Cell, Module, Netlist, coarsen
 
 # ---------------------------------------------------------------------------
 # IR data
@@ -83,6 +83,7 @@ class StateVar(Signal):
     q_bits: tuple = ()       # the register's output net bits (for netlist matching)
     clock: str | None = None  # clock domain name, in a multi-clock model
     aux: bool = False         # auxiliary state added by the model (a clock-ratio counter)
+    has_init: bool = False    # the source gives a power-on value (Verilog `initial`/`init` attribute)
 
 
 @dataclass
@@ -895,7 +896,8 @@ class _Builder:
         name = self.st_names.fresh(origin)
         init = self.init_of(q, origin)
         domain = self.clock_domain(c.connections["CLK"][0], _where(c))
-        var = StateVar(name, width, origin, init, cell=c.name, q_bits=tuple(q), clock=domain)
+        var = StateVar(name, width, origin, init, cell=c.name, q_bits=tuple(q), clock=domain,
+                       has_init=self.has_init(q))
         self.states.append(var)
         gate = self.gates.get(c.connections["CLK"][0])
         if gate and not c.param("CLK_POLARITY"):
@@ -998,7 +1000,7 @@ class _Builder:
         name = self.st_names.fresh(origin)
         domain = self.clock_domain(en[0], _where(c))
         var = StateVar(name, width, origin, self.init_of(q, origin), cell=c.name, q_bits=tuple(q),
-                       clock=domain)
+                       clock=domain, has_init=self.has_init(q))
         self.states.append(var)
         eff = rv = pol = None
         held = [Piece(width, Ref("s", name), 0)]
@@ -1047,7 +1049,8 @@ class _Builder:
         q, width = c.connections["Q"], c.param("WIDTH")
         origin = self.public_name(q) or c.name
         name = self.st_names.fresh(origin)
-        var = StateVar(name, width, origin, self.init_of(q, origin), cell=c.name, q_bits=tuple(q))
+        var = StateVar(name, width, origin, self.init_of(q, origin), cell=c.name, q_bits=tuple(q),
+                       has_init=self.has_init(q))
         self.states.append(var)
         self.general_latches.append(var)
         en_pol = bool(c.param("EN_POLARITY"))
@@ -1229,7 +1232,7 @@ class _Builder:
             width = max(1, (ratio - 1).bit_length())
             cnt_name = self.st_names.fresh(f"_phase_{slow}")
             cnt = StateVar(cnt_name, width, f"{what} phase counter", init=0,
-                           cell=f"$asiclib_ratio_{slow}", aux=True)
+                           cell=f"$asiclib_ratio_{slow}", aux=True, has_init=True)
             self.states.append(cnt)
             cnt_bus = [Piece(width, Ref("s", cnt_name), 0)]
             one = [Piece(width, None, 0, 1)]
@@ -1263,6 +1266,12 @@ class _Builder:
         if raw is None:
             return 0
         return _bits_value(str(raw), f"init of {origin}", self.xsites)
+
+    def has_init(self, q) -> bool:
+        """Whether the register's output net carries an `init` attribute (a Verilog
+        `initial` value) with at least one defined bit."""
+        raw = self.net_attr(q, "init")
+        return raw is not None and any(ch in "01" for ch in str(raw))
 
     def net_attr(self, bits, attr: str):
         for name in self._by_bits().get(tuple(bits), []):
@@ -1307,8 +1316,10 @@ class _Builder:
                 word = lambda param: _bits_value(
                     str(c.parameters[param])[::-1][k * width:(k + 1) * width][::-1] or "0",
                     f"{origin} read port {k} {param}", self.xsites)
+                init_bits = str(c.parameters.get("RD_INIT_VALUE", ""))[::-1][k * width:(k + 1) * width]
                 reg = StateVar(self.st_names.fresh(f"{name}_rd{k}"), width, f"{origin} read port {k}",
-                               word("RD_INIT_VALUE"), cell=f"{c.name}#rd{k}", clock=domain)
+                               word("RD_INIT_VALUE"), cell=f"{c.name}#rd{k}", clock=domain,
+                               has_init=self.has_init(data) or any(ch in "01" for ch in init_bits))
                 self.states.append(reg)
                 arst = conn["RD_ARST"][k] != "0"
                 if arst:  # visible value while reset is asserted: like a $adff

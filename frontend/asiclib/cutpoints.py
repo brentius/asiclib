@@ -357,7 +357,6 @@ class ModelEval:
         """Per-cycle words with the semantics of `ASIClib.Cells`; None when the
         op is not modelled or an operand has no value."""
         op, a, y = n.op, n.args, n.width
-        K = self.K
         M = _m(y)
 
         def opnd(bus):

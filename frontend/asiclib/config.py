@@ -107,6 +107,7 @@ class Design:
     wrapped: str | None = None    # the top is a generated monitor around this instance of the design
     netlist_stimulus: Path | None = None
     spec: SpecConfig | None = None
+    safety: object | None = None  # asiclib.safety.Options, from [safety]
 
 
 _TABLE_FIELDS = {
@@ -165,7 +166,8 @@ def load(path: str | Path) -> Design:
     design = data.get("design")
     if not isinstance(design, dict) or "top" not in design or "sources" not in design:
         raise ASIClibError(f"{path}: [design] needs `top` and `sources`")
-    known = {"design", "clock", "reset", "cuts", "blackboxes", "netlist", "clock_gates", "interfaces", "check", "spec"}
+    known = {"design", "clock", "reset", "cuts", "blackboxes", "netlist", "clock_gates", "interfaces", "check", "spec",
+             "safety"}
     unknown = set(data) - known
     if unknown:
         raise ASIClibError(f"{path}: unknown sections {sorted(unknown)}")
@@ -183,6 +185,10 @@ def load(path: str | Path) -> Design:
         raise ASIClibError(f"{path}: [netlist] needs both sources and liberty")
     stimulus = netlist.get("stimulus")
     spec = _spec(path, root, data["spec"]) if "spec" in data else None
+    safety_options = None
+    if "safety" in data:
+        from asiclib import safety  # imports this module
+        safety_options = safety.parse_options(data["safety"], f"{path}: [safety]")
     return Design(
         name=design.get("name", design["top"]),
         top=design["top"],
@@ -206,6 +212,7 @@ def load(path: str | Path) -> Design:
         interfaces=protocols.parse(path, data.get("interfaces", {})),
         check=_check(path, root, data.get("check", {})),
         spec=spec,
+        safety=safety_options,
     )
 
 
@@ -237,8 +244,8 @@ def _spec(path: Path, root: Path, raw: dict) -> SpecConfig:
 
 
 CHECK_KEYS = {"cycles": int, "reset_cycles": int, "timeout": (int, float), "skip": list, "equiv": list,
-              "seed": int}
-STEPS = ("difftest", "rtl_equiv", "reset", "prove", "interfaces", "cuts", "netlist", "equiv", "spec")
+              "seed": int, "cover_bound": int, "cache": bool}
+STEPS = ("difftest", "rtl_equiv", "reset", "prove", "covers", "safety", "interfaces", "cuts", "netlist", "equiv", "spec")
 
 
 def _check(path: Path, root: Path, raw: dict) -> dict:
@@ -247,6 +254,8 @@ def _check(path: Path, root: Path, raw: dict) -> dict:
         raise ASIClibError(f"{path}: [check] cycles must be positive")
     if raw.get("reset_cycles", 2) < 0:
         raise ASIClibError(f"{path}: [check] reset_cycles must be non-negative")
+    if raw.get("cover_bound", 40) < 0:
+        raise ASIClibError(f"{path}: [check] cover_bound must be non-negative")
     timeout = raw.get("timeout", 600)
     if timeout <= 0 or (isinstance(timeout, float) and not math.isfinite(timeout)):
         raise ASIClibError(f"{path}: [check] timeout must be finite and positive")

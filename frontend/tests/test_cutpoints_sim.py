@@ -14,9 +14,9 @@ import random
 
 import pytest
 
-from asiclib import config, cutpoints, difftest, netlist_eq, tools
+from asiclib import config, cutpoints, difftest, lean_worker, netlist_eq, tools
 from asiclib.cuts import Generated, bundle
-from asiclib.cutpoints import (Cutpoint, ModelEval, WordCutpointGroup, compute_cone_reg_support,
+from asiclib.cutpoints import (ModelEval, compute_cone_reg_support,
                                emit_cutpoint_section, eval_model_traces, propose_cutpoints,
                                sample_indices)
 from asiclib import emit_lean
@@ -526,9 +526,10 @@ def test_emit_section_definitions_elaborate(dp, tmp_path):
     eq = "\n".join(["set_option autoImplicit false", "set_option maxRecDepth 100000",
                     f"namespace {ens}", "open ASIClib", *defs, f"end {ens}", ""])
     src = tmp_path / "Section.lean"
-    src.write_text(bundle(Generated(rtl, gate, rtext, gtext, eq)), encoding="utf-8")
-    result = tools.run([tools.require("lake"), "env", "lean", src], tools.lean_root(), timeout=900)
-    assert result.returncode == 0 and "error" not in result.stdout, result.stdout[-3000:]
+    text = bundle(Generated(rtl, gate, rtext, gtext, eq))
+    src.write_text(text, encoding="utf-8")
+    ok, out = lean_worker.check(src, text, module_name="Section", timeout=900)
+    assert ok and "error" not in out, out[-3000:]
 
 
 # ---------------------------------------------------------------------------

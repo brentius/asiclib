@@ -93,6 +93,8 @@ class ModuleReport:
     instances: dict[str, str]
     issues: list[str] = field(default_factory=list)
     gated_latches: Counter = field(default_factory=Counter)
+    declared_blackboxes: dict[str, int] = field(default_factory=dict)  # `[blackboxes]` kind -> instances
+    issue_origins: dict[str, str] = field(default_factory=dict)  # issue -> first offending cell's Yosys `src`
 
 
 def _module_report(netlist: Netlist, module: Module, gates: dict | None = None,
@@ -111,46 +113,54 @@ def _module_report(netlist: Netlist, module: Module, gates: dict | None = None,
     memories = []
     instances = {}
     issues = []
+    origins: dict[str, str] = {}
     gated_latches: Counter = Counter()
     for cell in module.cells.values():
-        kind = "instance" if cell.type in netlist.modules else classify(cell.type)
-        if kind == "register":
-            registers += 1
-            register_bits += len(cell.connections.get("Q", ()))
-            if cell.type in LATCHES:
-                if cell.connections.get("EN") in root:
-                    if cell.param("EN_POLARITY"):
-                        gated_latches[cell.type] += 1
-                    else:
-                        issues.append(f"{cell.type}: latch transparent while a gated clock is low")
-                elif len(declared_bits) > 1:
-                    issues.append(f"{cell.type}: general level-sensitive latch in a multi-clock design")
-                continue
-            clk = cell.connections.get("CLK")
-            clock = (root.get(clk, clk), cell.param("CLK_POLARITY"))
-            if clock not in clocks:
-                clocks.append(clock)
-            if cell.type == "$adff":
-                arst = (cell.connections.get("ARST"), cell.param("ARST_POLARITY"))
-                if arst not in resets:
-                    resets.append(arst)
-        elif kind == "memory":
-            memories.append((cell.name, cell.param("SIZE"), cell.param("WIDTH")))
-        elif kind == "instance":
-            target = netlist.modules.get(cell.type)
-            instances[cell.name] = cell.type
-            if target is None:
-                issues.append(f"instance {cell.name} of undefined module {cell.type}")
-        elif kind == "later":
-            issues.append(f"{cell.type}: {LATER[cell.type]}")
-        elif kind == "unknown":
-            issues.append(f"{cell.type}: unknown internal cell")
+        before = len(issues)
+        try:
+            kind = "instance" if cell.type in netlist.modules else classify(cell.type)
+            if kind == "register":
+                registers += 1
+                register_bits += len(cell.connections.get("Q", ()))
+                if cell.type in LATCHES:
+                    if cell.connections.get("EN") in root:
+                        if cell.param("EN_POLARITY"):
+                            gated_latches[cell.type] += 1
+                        else:
+                            issues.append(f"{cell.type}: latch transparent while a gated clock is low")
+                    elif len(declared_bits) > 1:
+                        issues.append(f"{cell.type}: general level-sensitive latch in a multi-clock design")
+                    continue
+                clk = cell.connections.get("CLK")
+                clock = (root.get(clk, clk), cell.param("CLK_POLARITY"))
+                if clock not in clocks:
+                    clocks.append(clock)
+                if cell.type == "$adff":
+                    arst = (cell.connections.get("ARST"), cell.param("ARST_POLARITY"))
+                    if arst not in resets:
+                        resets.append(arst)
+            elif kind == "memory":
+                memories.append((cell.name, cell.param("SIZE"), cell.param("WIDTH")))
+            elif kind == "instance":
+                target = netlist.modules.get(cell.type)
+                instances[cell.name] = cell.type
+                if target is None:
+                    issues.append(f"instance {cell.name} of undefined module {cell.type}")
+            elif kind == "later":
+                issues.append(f"{cell.type}: {LATER[cell.type]}")
+            elif kind == "unknown":
+                issues.append(f"{cell.type}: unknown internal cell")
+        finally:  # also after `continue`: remember where each new issue comes from
+            src = str(cell.attributes.get("src", "")).split("|")[0]
+            for issue in issues[before:]:
+                if src:
+                    origins.setdefault(issue, src)
     if len(clocks) > 1 and not all(len(c[0]) == 1 and c[0][0] in declared_bits for c in clocks):
         issues.append(f"{len(clocks)} clock domains (clock net, polarity); the model handles one")
     widths = lambda d: {p.name: p.width for p in module.ports.values() if p.direction == d}
     return ModuleReport(module.name, widths("input"), widths("output"), widths("inout"), cells,
                         register_bits, registers, memories, clocks, resets, instances,
-                        sorted(set(issues)), gated_latches)
+                        sorted(set(issues)), gated_latches, issue_origins=origins)
 
 
 @dataclass
@@ -162,6 +172,19 @@ class Inventory:
     @property
     def issues(self) -> list[str]:
         return [f"{m.name}: {issue}" for m in self.modules for issue in m.issues]
+
+    def issues_with_origins(self) -> list[str]:
+        """`issues`, each followed by the Yosys `src` of its first offending cell when known."""
+        return [f"{m.name}: {issue}" + (f" ({m.issue_origins[issue]})" if issue in m.issue_origins else "")
+                for m in self.modules for issue in m.issues]
+
+    @property
+    def declared_blackboxes(self) -> dict[str, int]:
+        """Instances of each declared `[blackboxes]` module, over every module."""
+        total: Counter = Counter()
+        for m in self.modules:
+            total.update(m.declared_blackboxes)
+        return dict(sorted(total.items()))
 
     def by_status(self) -> dict[str, Counter]:
         out: dict[str, Counter] = {}
@@ -186,6 +209,7 @@ class Inventory:
                 "memories": [{"cell": c, "words": s, "width": w} for c, s, w in m.memories],
                 "clock_domains": len(m.clocks), "async_resets": len(m.async_resets),
                 "instances": m.instances, "issues": m.issues,
+                "declared_blackboxes": dict(sorted(m.declared_blackboxes.items())),
             } for m in self.modules],
         }
 
@@ -203,6 +227,8 @@ class Inventory:
                 lines.append(f"  memory {cell}: {words} x {width}")
             for mod, n in sorted(Counter(m.instances.values()).items()):
                 lines.append(f"  instances of {mod}: {n}")
+            for mod, n in sorted(m.declared_blackboxes.items()):
+                lines.append(f"  declared blackbox {mod}: x{n} (outputs free, inputs observed)")
         lines.append("")
         lines.append("cell kinds by status:")
         for status, counter in sorted(self.by_status().items()):
@@ -241,9 +267,13 @@ def inventory(netlist: Netlist, design=None) -> Inventory:
     reports = [_module_report(netlist, m, gates,
                               declared_bits if m.name == netlist.top_module.name else set())
                for m in order if not m.blackbox]
+    declared_bbs = set(design.blackboxes) if design is not None else set()
     blackboxes = {m.name for m in order if m.blackbox} - set(gates)
+    undeclared = blackboxes - declared_bbs
     for report in reports:
-        counts = Counter(t for t in report.instances.values() if t in blackboxes)
+        counts = Counter(t for t in report.instances.values() if t in undeclared)
         report.issues = sorted(set(report.issues) | {
             f"blackbox {name} x{n}: needs a declared contract" for name, n in counts.items()})
+        report.declared_blackboxes = dict(sorted(Counter(
+            t for t in report.instances.values() if t in blackboxes and t in declared_bbs).items()))
     return Inventory(netlist.top, netlist.digest, reports)
