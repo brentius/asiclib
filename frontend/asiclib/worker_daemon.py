@@ -550,6 +550,15 @@ def stop(root: Path | None = None, *, wait: float = 20.0) -> bool:
             time.sleep(0.1)
         if pid_alive(pid) and ping(state, 1.0) is not None:
             _terminate(pid)  # unresponsive: its Lean workers see EOF on their pipes and exit
+        # It stops answering before it finishes shutting its pool down: wait for
+        # the process itself, so "stopped" means gone.
+        while time.monotonic() < deadline and pid_alive(pid):
+            time.sleep(0.05)
+        if pid_alive(pid):
+            _terminate(pid)
+            killed = time.monotonic() + 5.0
+            while time.monotonic() < killed and pid_alive(pid):
+                time.sleep(0.05)
     _remove_state(root, state["token"])
     return alive
 
