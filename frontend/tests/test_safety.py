@@ -99,7 +99,7 @@ def test_fifo_pointers_in_range(tmp_path):
     assert [o.status for o in mem] == ["proved", "proved"]
     assert mem[0].origin == "safety: memory mem read port 0 address < 12 (fifo.v:4)"
     assert mem[1].origin == "safety: memory mem write port 0 address < 12 (fifo.v:4)"
-    assert result.abstracted == ["mem"]
+    assert result.abstracted == []  # small memories are modelled word by word
     assert "re-proved in Lean" in mem[0].detail
     assert not result.fsms
 
@@ -278,11 +278,27 @@ endmodule
 """
 
 
-def test_address_from_memory_data_is_only_unknown(tmp_path):
-    # the pointer comes out of the (abstracted) memory: a counterexample may be spurious
+def test_address_from_memory_data_is_refuted(tmp_path):
+    # small memory: modelled exactly, so a pointer read out of it is a real counterexample
     result = _run(tmp_path, "chase", CHASE)
+    by_kind = {("read" if " read port " in o.origin else "write"): o for o in result.of("memory")}
+    assert by_kind["write"].status == "proved", result.render()
+    assert by_kind["read"].status == "refuted" and not by_kind["read"].abstract, result.render()
+    assert result.abstracted == []
+    assert result.status == "FAIL"
+
+
+BIG_CHASE = CHASE.replace("[2:0] wd", "[8:0] wd").replace("[2:0] wa", "[8:0] wa") \
+    .replace("[2:0] p", "[8:0] p").replace("reg [2:0] next_of [0:5]", "reg [8:0] next_of [0:399]") \
+    .replace("reg [2:0] ptr", "reg [8:0] ptr").replace("wa < 3'd6", "wa < 9'd400")
+
+
+def test_address_from_oversize_memory_is_only_unknown(tmp_path):
+    # above the BTOR2 expansion limit the memory is abstracted: a counterexample may be spurious
+    result = _run(tmp_path, "chase", BIG_CHASE)
     by_kind = {("read" if " read port " in o.origin else "write"): o for o in result.of("memory")}
     assert by_kind["write"].status == "proved", result.render()
     assert by_kind["read"].status == "unknown" and by_kind["read"].abstract, result.render()
     assert "abstracted memory" in by_kind["read"].detail
+    assert result.abstracted == ["next_of"]
     assert result.status == "ERROR"

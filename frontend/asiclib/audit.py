@@ -136,9 +136,6 @@ class _VacBtor(btor._Btor):
         m = self.m
         if m.instances:
             raise Unsupported("the model checker runs on the flat model (no cut instances)")
-        if m.memories:
-            raise Unsupported(f"memories ({', '.join(x.name for x in m.memories)}) are not supported by "
-                              f"the model checker yet")
         assumes = m.assumes()
         for sig in m.inputs:
             self.width[("i", sig.name)] = sig.width
@@ -147,6 +144,7 @@ class _VacBtor(btor._Btor):
         inits = {v.name: self.const(v.width, v.init) for v in m.states}
         cw = max(2, (trace_cycles + 1).bit_length()) if enable is None else 1
         aux_init = self.const(cw, 0)
+        self.memory_states()
         for v in m.states:
             self.width[("s", v.name)] = v.width
             self.refs[("s", v.name)] = self.emit(f"state {self.sort(v.width)} {v.name}")
@@ -158,9 +156,8 @@ class _VacBtor(btor._Btor):
         roots = [v.next for v in m.states if v.next] + [b for c in assumes for b in (c.en, c.a)]
         if enable is not None:
             roots.append(list(enable))
-        for n in m.cone(roots):
-            self.width[("w", n.name)] = n.width
-            self.refs[("w", n.name)] = self.node(n)
+        self.logic(roots)
+        self.memory_next()
         for v in m.states:
             nid = self.refs[("w", v.next)] if v.next else self.refs[("s", v.name)]
             self.emit(f"next {self.sort(v.width)} {self.refs[('s', v.name)]} {nid}")

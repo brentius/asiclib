@@ -16,7 +16,13 @@ Cycle-level semantics (recorded in `Model.assumptions`):
 * an asynchronous reset is sampled with the inputs: while asserted the
   register reads as its reset value, and the next edge keeps that value
   (Yosys's `async2sync` transform);
-* registers without an `init` attribute start at 0.
+* registers without an `init` attribute start at 0;
+* asynchronous set/clear (`$dffsr`, per bit, clear over set) and load
+  (`$aldff`, AD while ALOAD) act like that reset: level-sensitive, on the
+  visible value and on the value the next edge keeps. They are lowered onto
+  `or`/`and`/`not`/`mux` nodes, so no backend has a cell of its own for them;
+* set/reset latches (`$dlatchsr`, and `$sr` without an enable) are general
+  latches reading `((en ? D : q) | set) & ~clr` per bit.
 
 With several declared clock domains (M6), one step is one instant at which any
 subset of the clocks has a rising edge. Each clock gets a free 1-bit input
@@ -166,6 +172,13 @@ class Model:
     # (a wire may be an arbitrary combinational function of state).
     bit_refs: dict = field(default_factory=dict)
     clock_relations: list[dict] = field(default_factory=list)
+    # Registers with level-sensitive asynchronous set/clear or load (`$dffsr`,
+    # `$aldff`): `(state name, visible value bus, [(control bus, active level)],
+    # per_bit)`. A bit's override is active where any control bus bit is at its
+    # active level (bit 0 of each when not `per_bit`). Not part of the semantics:
+    # `difftest.stimulus` uses it to avoid event-driven simulation races (see
+    # `_Builder._note_level_async`).
+    async_watch: list[tuple] = field(default_factory=list)
 
     def asserts(self) -> list[Check]:
         """What must be proved. A flattened submodule's `assume` is a claim about
@@ -283,6 +296,12 @@ OTHER = {"$shift", "$shiftx", "$mux", "$bwmux", "$pmux", "$bmux", "$demux", "$po
 ALIASES = {"$concat", "$slice"}
 IGNORED = {"$print", "$check", "$assert", "$assume", "$cover", "$live", "$fair"}
 CHECKS = {"$check", "$assert", "$assume", "$cover"}
+# Edge-triggered flip-flops. The asynchronous controls of `$adff` (ARST),
+# `$dffsr`/`$dffsre` (per-bit SET/CLR) and `$aldff`/`$aldffe` (ALOAD/AD) are
+# level-sensitive in the model, Yosys's `async2sync` semantics: see `register`.
+FLOPS = ("$dff", "$adff", "$dffsr", "$dffsre", "$aldff", "$aldffe")
+# Level-sensitive latches: `$sr` is a set/reset latch with no enable.
+LATCH_CELLS = ("$dlatch", "$adlatch", "$dlatchsr", "$sr")
 
 
 def _where(cell: Cell) -> str:
@@ -335,6 +354,7 @@ class _Builder:
         self.assumptions: list[str] = []
         self.wire_count = 0
         self.deferred: list = []
+        self.async_watch: list[tuple] = []
 
     # -- driving ------------------------------------------------------------
 
@@ -463,7 +483,7 @@ class _Builder:
             found.setdefault(self.root_clock(bit), what)
 
         for c in self.mod.cells.values():
-            if c.type in ("$dff", "$adff"):
+            if c.type in FLOPS:
                 add(c.connections["CLK"][0], _where(c))
             elif c.type in self.cuts:
                 sub = self.cuts[c.type]
@@ -555,18 +575,26 @@ class _Builder:
                 raise Unsupported(f"clock gate {gname} is not on a declared clock")
         self.clock_name = None
         polarity = set()  # every clocked element, registers and memory ports alike
+        edge_users: dict[int, str] = {}  # polarity -> the first element using it (for the message)
         for c in mod.cells.values():
-            if c.type in ("$dff", "$adff"):
+            if c.type in FLOPS:
                 polarity.add(c.param("CLK_POLARITY"))
+                edge_users.setdefault(c.param("CLK_POLARITY"), _where(c))
             elif c.type == "$mem_v2":
                 for port in ("RD", "WR"):
                     for j in range(c.param(f"{port}_PORTS")):
                         if (c.param(f"{port}_CLK_ENABLE") >> j) & 1:
                             polarity.add((c.param(f"{port}_CLK_POLARITY") >> j) & 1)
+                            edge_users.setdefault((c.param(f"{port}_CLK_POLARITY") >> j) & 1,
+                                                  f"{_where(c)} {port} port {j}")
             elif c.type in self.cuts and self.cuts[c.type].clock is not None:
                 polarity.add(0 if self.cuts[c.type].negedge else 1)
+                edge_users.setdefault(0 if self.cuts[c.type].negedge else 1, f"instance {c.name}")
         if len(polarity) > 1:
-            raise Unsupported("registers or memory ports on both clock edges; the model has one edge")
+            raise Unsupported(
+                f"registers or memory ports on both clock edges ({edge_users.get(1)} on the rising "
+                f"edge, {edge_users.get(0)} on the falling edge); the model has one active edge per "
+                f"step, so a design must be clocked on a single edge")
         self.edge = 0 if polarity == {0} else 1
         if polarity == {0}:
             if self.multiclock:
@@ -637,15 +665,13 @@ class _Builder:
         self.blackbox_order = {kind: [c.name for c in insts] for kind, insts in groups.items()}
 
         # registers and memories
-        reg_cells = [c for c in mod.cells.values() if c.type in ("$dff", "$adff")]
+        reg_cells = [c for c in mod.cells.values() if c.type in FLOPS]
         self.reg_of: dict[Ref, StateVar] = {}   # a register's read value (its `s` field or arst wire)
         for c in reg_cells:
             self.register(c)
         for c in mod.cells.values():   # after the registers: a latch reads their next values
-            if c.type in ("$dlatch", "$adlatch"):
+            if c.type in LATCH_CELLS:
                 self.latch(c)
-            elif c.type in ("$dlatchsr", "$sr"):
-                raise Unsupported(f"{_where(c)}: {c.type} is not modelled")
         for c in mod.cells.values():
             if c.type == "$mem_v2":
                 self.memory(c)
@@ -658,7 +684,7 @@ class _Builder:
         # combinational cells: claim outputs first, fill arguments after
         for c in mod.cells.values():
             if (not c.internal or c.type in self.cuts
-                    or c.type in ("$dff", "$adff", "$mem_v2", "$dlatch", "$adlatch")
+                    or c.type in FLOPS or c.type in LATCH_CELLS or c.type == "$mem_v2"
                     or (c.type in IGNORED and c.type not in CHECKS)):
                 continue
             if c.type in ALIASES:
@@ -724,7 +750,7 @@ class _Builder:
                       self.xsites, self.assumptions, polarity == {0}, self.blackbox_order,
                       self.instances, self.checks,
                       clocks=self.clocks, tick_fields=dict(self.tick_fields),
-                      clock_relations=self.clock_relations)
+                      clock_relations=self.clock_relations, async_watch=self.async_watch)
         # Every net bit that resolves to a model signal, for netlist matching
         # (`$concat`/`$slice` aliases are followed).
         refs = {}
@@ -750,8 +776,8 @@ class _Builder:
                     first = ((k, 0, pk), f"the gated clock of {self.gates[b][2]} drives output {p.name}")
         for ck, c in enumerate(self.mod.cells.values()):
             for qk, (port, bits) in enumerate(c.connections.items()):
-                if ((c.type in ("$dff", "$adff") and port == "CLK")
-                        or (c.type in ("$dlatch", "$adlatch") and port == "EN")
+                if ((c.type in FLOPS and port == "CLK")
+                        or (c.type in LATCH_CELLS and port == "EN")
                         or c.port_directions.get(port, "input") != "input"):
                     continue
                 for b in bits:
@@ -904,13 +930,19 @@ class _Builder:
             raise Unsupported(f"{_where(c)}: a falling-edge flip-flop on the gated clock of {gate[2]}")
 
         def data(c=c, var=var, gate=gate) -> Bus:
-            """D, or (on a gated clock) D when the gate's enable is high, else the stored value."""
+            """D, or (on a gated clock) D when the gate's enable is high, else the stored
+            value. A clock enable (`$dffsre`, `$aldffe`) holds the stored value likewise."""
             d = self.bus(c.connections["D"], _where(c) + " D")
+            stored = [Piece(var.width, Ref("s", var.name), 0)]
+            if "EN" in c.connections:
+                en = self._level(c, "EN", 1, True)
+                w = self.fresh_wire("ce")
+                self.node(w, var.width, "mux", [stored, d, en], _where(c))
+                d = [Piece(var.width, Ref("w", w), 0)]
             if not gate:
                 return d
             w = self.fresh_wire("ce")
-            self.node(w, var.width, "mux", [[Piece(var.width, Ref("s", var.name), 0)], d,
-                                            self.gate_enable(c.connections["CLK"][0])], _where(c))
+            self.node(w, var.width, "mux", [stored, d, self.gate_enable(c.connections["CLK"][0])], _where(c))
             return [Piece(var.width, Ref("w", w), 0)]
 
         if c.type == "$dff":
@@ -920,6 +952,33 @@ class _Builder:
                 nxt = self.fresh_wire("n")
                 self.node(nxt, var.width, "bus", [self.hold_on_tick(var, data(), _where(c))], _where(c))
                 var.next = nxt
+        elif c.type in ("$dffsr", "$dffsre", "$aldff", "$aldffe"):
+            # The visible value and the next value apply the same asynchronous
+            # controls, sampled with the inputs, to the stored value and to the
+            # (ticked) data: per bit, `$dffsr` gives clear over set over the value
+            # (simlib's priority), `$aldff` gives AD while ALOAD is asserted.
+            eff = self.names.fresh(f"q_{name}")
+            self.reg_of[Ref("w", eff)] = var
+            self.drive(q, Ref("w", eff), _where(c))
+            def fill(c=c, var=var, eff=eff):
+                stored = [Piece(var.width, Ref("s", var.name), 0)]
+                held = self.hold_on_tick(var, data(), _where(c))
+                nxt = self.fresh_wire("n")
+                visible = [Piece(var.width, Ref("w", eff), 0)]
+                if c.type in ("$dffsr", "$dffsre"):
+                    set_ = self._level(c, "SET", var.width, True)
+                    keep = self._level(c, "CLR", var.width, False)
+                    self._set_clear(eff, var.width, stored, set_, keep, _where(c))
+                    self._set_clear(nxt, var.width, held, set_, keep, _where(c))
+                    self.async_watch.append((var.name, visible, [(set_, 1), (keep, 0)], True))
+                else:
+                    load = self._level(c, "ALOAD", 1, True)
+                    ad = self.bus(c.connections["AD"], _where(c) + " AD")
+                    self.node(eff, var.width, "mux", [stored, ad, load], _where(c))
+                    self.node(nxt, var.width, "mux", [held, ad, load], _where(c))
+                    self.async_watch.append((var.name, visible, [(load, 1)], False))
+                var.next = nxt
+            self._note_level_async()
         else:
             eff = self.names.fresh(f"q_{name}")
             self.reg_of[Ref("w", eff)] = var
@@ -935,6 +994,33 @@ class _Builder:
                 self.node(nxt, var.width, "arst", [pol, rst, Piece(var.width, None, 0, rv), held], _where(c))
                 var.next = nxt
         self.deferred.append(fill)
+
+    def _level(self, c: Cell, port: str, width: int, asserted: bool) -> Bus:
+        """Pin `port` of `c` as a bus that is 1 where the pin is asserted (`asserted`)
+        or deasserted (not `asserted`), by the cell's `<port>_POLARITY`."""
+        bus = self.bus(c.connections[port], f"{_where(c)} {port}")
+        if len(c.connections[port]) != width:
+            raise ASIClibError(f"{_where(c)}: {port} has {len(c.connections[port])} bits, expected {width}")
+        if bool(c.param(f"{port}_POLARITY")) == asserted:
+            return bus
+        w = self.fresh_wire("ap")
+        self.node(w, width, "not", [False, width, bus], f"{_where(c)} {port}")
+        return [Piece(width, Ref("w", w), 0)]
+
+    def _set_clear(self, name: str, width: int, value: Bus, set_: Bus, keep: Bus, what: str) -> None:
+        """Node `name` = `(value | set) & keep`, `keep` being the deasserted clear:
+        per bit, clear over set over `value` (simlib's `$dffsr`/`$dlatchsr`/`$sr`)."""
+        o = self.fresh_wire("sr")
+        self.node(o, width, "or", [False, width, value, set_], what)
+        self.node(name, width, "and", [False, width, [Piece(width, Ref("w", o), 0)], keep], what)
+
+    def _note_level_async(self) -> None:
+        note = ("asynchronous set/clear (`$dffsr`) and load (`$aldff`) are level-sensitive, sampled with "
+                "the inputs like an asynchronous reset: while asserted they set the visible value and the "
+                "value kept by the next step (an event-driven RTL simulation keeps the old value when a "
+                "control is released while another stays asserted, or when AD changes during a load)")
+        if note not in self.assumptions:
+            self.assumptions.append(note)
 
     # -- latches on gated clocks ------------------------------------------------------
 
@@ -986,11 +1072,14 @@ class _Builder:
         q`, where D' is D just after the edge. D (and the clear) must come
         straight from flip-flops, so D' is their next value; an async clear acts
         on the value read in the cycle like an `$adff`'s."""
-        en = c.connections["EN"]
+        en = c.connections.get("EN", ())
         gate = self.gates.get(en[0]) if len(en) == 1 else None
         if gate is None:
             self.latch_general(c)
             return
+        if c.type == "$dlatchsr":
+            raise Unsupported(f"{_where(c)}: a set/reset latch ($dlatchsr) on the gated clock of {gate[2]} "
+                              f"(set/reset latches are modelled as general latches only)")
         if not c.param("EN_POLARITY"):
             raise Unsupported(f"{_where(c)}: a latch transparent while its gated clock is low")
         if self.edge != 1:
@@ -1041,7 +1130,8 @@ class _Builder:
         a clock gate): transparent while its enable is asserted, holding
         otherwise. The output reads `en ? D : q` before the edge. After the edge,
         `settle_general_latches` evaluates the same network with updated state.
-        Asynchronous clear dominates both phases."""
+        Asynchronous clear dominates both phases. A set/reset latch (`$dlatchsr`,
+        or `$sr` with no enable) reads `((en ? D : q) | set) & ~clr` per bit."""
         if self.multiclock:
             raise Unsupported(f"{_where(c)}: a general level-sensitive latch (enable not a clock gate) "
                               f"in a multi-clock design; only latches on declared clock gates are "
@@ -1053,12 +1143,27 @@ class _Builder:
                        has_init=self.has_init(q))
         self.states.append(var)
         self.general_latches.append(var)
-        en_pol = bool(c.param("EN_POLARITY"))
+        en_pol = bool(c.param("EN_POLARITY")) if c.type != "$sr" else True
         is_arst = c.type == "$adlatch"
         out = self.fresh_wire("ql")
         self.drive(q, Ref("w", out), _where(c))
 
         def fill(c=c, var=var, en_pol=en_pol, out=out, is_arst=is_arst):
+            stored = [Piece(var.width, Ref("s", var.name), 0)]
+            if c.type in ("$dlatchsr", "$sr"):
+                if c.type == "$sr":
+                    trans = stored
+                else:
+                    en = self._level(c, "EN", 1, True)
+                    d = self.bus(c.connections["D"], _where(c) + " D")
+                    w = self.fresh_wire("lt")
+                    self.node(w, var.width, "mux", [stored, d, en], _where(c))
+                    trans = [Piece(var.width, Ref("w", w), 0)]
+                set_ = self._level(c, "SET", var.width, True)
+                keep = self._level(c, "CLR", var.width, False)
+                self._set_clear(out, var.width, trans, set_, keep, _where(c))
+                var.next = out
+                return
             en = self.bus(c.connections["EN"], _where(c) + " EN")
             if not en_pol:
                 w = self.fresh_wire("en")

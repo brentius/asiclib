@@ -31,7 +31,7 @@ shared. The kernel re-checks the rewrite as a definitional equality.
 `cells_simp` then unfolds every `Cells` function that `bv_decide` understands,
 and rewrites the fast primitives back to core `BitVec` operations. `cells_norm`
 is a best-effort normalizer tried before falling back to `bv_decide`. Cells it
-cannot reason about (division, `$pow`, `$lut`, memories, ...) stay folded:
+cannot reason about (division, `$pow`, `$sop`, memories, ...) stay folded:
 `bv_decide` treats them as atoms, which is enough when both sides apply them to
 the same arguments.
 -/
@@ -97,6 +97,67 @@ theorem shift_ge {s sb : Bool} {y n m : Nat} (h : y ≤ n) (a : BitVec n) (b : B
   simp only [shift]
   rw [e]
 
+/-! ### Reductions, selections and LUTs for `bv_decide`
+
+`parity` is a `Nat.fold`, and `$bmux`/`$demux`/`$lut` index by `toNat`, which
+`bv_decide` cannot bit-blast: left folded, they are opaque atoms, so a property
+that depends on what `^vec` computes (a parity check, a Gray code) does not
+re-prove. The rewrites below state each in core `BitVec`/`Bool` operations.
+Widths in generated models are numerals, so `parityUpTo_succ` unrolls `^vec`
+into an `n`-long XOR chain of `getLsbD` (and stops: a non-numeral width does
+not match `k + 1`), and the widths `n + w` and `2 ^ n` below are closed terms
+that `bv_decide` evaluates. -/
+
+/-- XOR of bits `0 .. k-1` of `a`: `parity` by structural recursion, so that
+unrolling it builds no `Nat.fold` lambdas. -/
+def parityUpTo {n : Nat} (a : BitVec n) : Nat → Bool
+  | 0 => false
+  | k + 1 => parityUpTo a k ^^ a.getLsbD k
+
+theorem parityUpTo_zero {n : Nat} (a : BitVec n) : parityUpTo a 0 = false := rfl
+
+theorem parityUpTo_succ {n : Nat} (a : BitVec n) (k : Nat) :
+    parityUpTo a (k + 1) = (parityUpTo a k ^^ a.getLsbD k) := rfl
+
+theorem fold_xor_getLsbD {n : Nat} (a : BitVec n) :
+    ∀ k, Nat.fold k (fun i (_ : i < k) acc => acc ^^ a.getLsbD i) false = parityUpTo a k
+  | 0 => rfl
+  | k + 1 => by rw [Nat.fold_succ, fold_xor_getLsbD a k]; rfl
+
+theorem parity_eq {n : Nat} (a : BitVec n) : parity a = parityUpTo a n := fold_xor_getLsbD a n
+
+/-- `s * w` computed in `n + w` bits does not wrap (`s < 2^n`, `w < 2^w`). -/
+theorem toNat_scaled {n : Nat} (s : BitVec n) (w : Nat) :
+    (s.setWidth (n + w) * BitVec.ofNat (n + w) w).toNat = s.toNat * w := by
+  have hw : w < 2 ^ w := Nat.lt_two_pow_self
+  have hs : s.toNat < 2 ^ n := s.isLt
+  have hw' : w < 2 ^ (n + w) :=
+    Nat.lt_of_lt_of_le hw (Nat.pow_le_pow_right (by decide) (Nat.le_add_left w n))
+  have hs' : s.toNat < 2 ^ (n + w) :=
+    Nat.lt_of_lt_of_le hs (Nat.pow_le_pow_right (by decide) (Nat.le_add_right n w))
+  have hp : s.toNat * w < 2 ^ (n + w) := by
+    rw [Nat.pow_add]; exact Nat.mul_lt_mul'' hs hw
+  simp only [BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_ofNat,
+    Nat.mod_eq_of_lt hw', Nat.mod_eq_of_lt hs', Nat.mod_eq_of_lt hp]
+
+/-- `$bmux` as a shift by a bit-vector amount (`sel * w`, without wrapping). -/
+theorem bmux_eq (w : Nat) {m n : Nat} (a : BitVec m) (sel : BitVec n) :
+    bmux w a sel = (a >>> (sel.setWidth (n + w) * BitVec.ofNat (n + w) w)).setWidth w := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [bmux, sliceF_eq, BitVec.extractLsb'_toNat, BitVec.toNat_setWidth,
+    BitVec.toNat_ushiftRight, BitVec.ushiftRight_eq', toNat_scaled]
+
+/-- `$demux` as a shift by a bit-vector amount (`sel * w`, without wrapping). -/
+theorem demux_eq (y : Nat) {w n : Nat} (a : BitVec w) (sel : BitVec n) :
+    demux y a sel = (truncF y a) <<< (sel.setWidth (n + w) * BitVec.ofNat (n + w) w) := by
+  rw [BitVec.shiftLeft_eq', toNat_scaled]; simp only [demux, shlF_eq]
+
+/-- `$lut`: bit `A` of the table, as the low bit of the `2^n`-bit table shifted by `A`. -/
+theorem lut_eq (y table : Nat) {n : Nat} (a : BitVec n) :
+    lut y table a = ofBool y ((BitVec.ofNat (2 ^ n) table >>> a).getLsbD 0) := by
+  simp only [lut, BitVec.ushiftRight_eq', BitVec.getLsbD_ushiftRight, Nat.add_zero,
+    BitVec.getLsbD_ofNat, a.isLt, decide_true, Bool.true_and]
+
 end ASIClib.Cells
 
 -- `$shift` is rewritten only through these (never unfolded: that leaves `max y n`)
@@ -112,6 +173,9 @@ attribute [cells_bv] ASIClib.Cells.arst
   ASIClib.Cells.lt ASIClib.Cells.le ASIClib.Cells.gt ASIClib.Cells.ge
   ASIClib.Cells.eq ASIClib.Cells.ne
   ASIClib.Cells.reduceAnd ASIClib.Cells.reduceOr ASIClib.Cells.reduceBool
+  ASIClib.Cells.reduceXor ASIClib.Cells.reduceXnor ASIClib.Cells.parity_eq
+  ASIClib.Cells.parityUpTo_succ ASIClib.Cells.parityUpTo_zero
+  ASIClib.Cells.bmux_eq ASIClib.Cells.demux_eq ASIClib.Cells.lut_eq
   ASIClib.Cells.logicNot ASIClib.Cells.logicAnd ASIClib.Cells.logicOr
   ASIClib.Cells.shl ASIClib.Cells.sshl ASIClib.Cells.shr ASIClib.Cells.sshr
   ASIClib.Cells.shiftx_free ASIClib.Cells.sshrF ASIClib.Cells.shrN

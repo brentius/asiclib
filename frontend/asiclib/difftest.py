@@ -44,6 +44,7 @@ class Result:
     vcd_path: str | None = None
     testbench_path: str | None = None
     artifact_warnings: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # hints shown after the mismatches
 
     @property
     def ok(self) -> bool:
@@ -55,36 +56,123 @@ class Result:
                 f" ({self.wildcards} x/z bits on the RTL side treated as wildcards"
                 + (f", in {', '.join(sorted(self.wild_outputs))})" if self.wild_outputs else ")"))
         return "\n".join([head] + [f"  {m}" for m in self.mismatches[:20]]
+                         + [f"  note: {n}" for n in self.notes]
                          + vcd.artifact_lines(self.vcd_path, self.testbench_path, self.artifact_warnings))
+
+
+class _AsyncGuard:
+    """Keeps random stimulus clear of a known event-driven simulation divergence.
+
+    The model's asynchronous set/clear and load (`$dffsr`, `$aldff`) are level-
+    sensitive (Yosys's `async2sync`; the hardware). iverilog runs the RTL's
+    `always @(posedge clk or posedge set ...)` blocks only on edges, so a bit
+    whose override stays active from one cycle to the next while its visible
+    value moves away from the stored one (a clear released under a still-
+    asserted set; AD changing during a load) keeps its old value there until
+    the next edge. A row that would do so is redrawn, which the model (through
+    `sim.Stepper`) can tell before it is applied. A newly asserted override is
+    always fine: it is an edge of an asynchronous control in the RTL too."""
+
+    ATTEMPTS = 20
+
+    def __init__(self, model: Model):
+        self.stepper = None
+        self.active = None
+        if not model.async_watch or not sim.can_simulate(model):
+            return
+        probes: dict[str, tuple] = {}
+
+        def bits(bus) -> list[tuple[bool, int]]:
+            out = []
+            for piece in bus:
+                for k in range(piece.length):
+                    if piece.ref is None:
+                        out.append((False, (piece.value >> k) & 1))
+                    else:
+                        out.append((True, len(probes)))
+                        probes[f"p{len(probes)}"] = (piece.ref, piece.lo + k)
+            return out
+
+        index = {v.name: k for k, v in enumerate(model.states)}
+        self.layout = [(index[state], bits(visible), [(bits(b), level) for b, level in controls], per_bit)
+                       for state, visible, controls, per_bit in model.async_watch if state in index]
+        try:
+            self.stepper = sim.Stepper(model, probes)
+        except (ASIClibError, KeyError):  # a transformed model whose watched nodes are gone: no guard
+            self.stepper = None
+
+    def _peek(self, row: list[int]) -> tuple[list[list[bool]], bool]:
+        S, P = self.stepper.peek(row)
+        value = lambda spec: P[spec[1]] if spec[0] else spec[1]
+        actives, ok = [], True
+        for k, (st, visible, controls, per_bit) in enumerate(self.layout):
+            act = [any(value(b[i] if per_bit else b[0]) == level for b, level in controls)
+                   for i in range(len(visible))]
+            actives.append(act)
+            if self.active is not None:
+                prev = self.active[k]
+                ok = ok and not any(act[i] and prev[i] and value(visible[i]) != (S[st] >> i) & 1
+                                    for i in range(len(visible)))
+        return actives, ok
+
+    def choose(self, draw, previous: list[int] | None) -> list[int]:
+        """The first of up to `ATTEMPTS` drawn rows (then the previous row) that
+        keeps clear of the race; the last drawn one if none does."""
+        if self.stepper is None:
+            return draw()
+        candidates = (draw() for _ in range(self.ATTEMPTS))
+        last = None
+        for row in [*candidates, *([previous] if previous is not None else [])]:
+            actives, ok = self._peek(row)
+            if ok:
+                break
+            if last is None:
+                last = row
+        else:
+            row = last
+            actives, _ = self._peek(row)
+        self.stepper.commit()
+        self.active = actives
+        return row
 
 
 def stimulus(model: Model, cycles: int, seed: int, reset: str | None = None,
              reset_active_low: bool = True, reset_cycles: int = 2) -> list[list[int]]:
     """Seeded random input vectors; a named reset is asserted first, then rarely.
     Independent clocks tick during the initial reset window and randomly after
-    it. Related clocks tick according to their declared ratios."""
+    it. Related clocks tick according to their declared ratios. With
+    asynchronous set/clear or load flops, rows that would make an event-driven
+    simulation of the RTL diverge from the level-sensitive model are redrawn
+    (see `_AsyncGuard`)."""
     rng = random.Random(seed)
     ticks = set(model.tick_fields.values())
     columns = {sig.name: idx for idx, sig in enumerate(model.inputs)}
     ratios = [(columns[model.tick_fields[rel["fast"]]], columns[model.tick_fields[rel["slow"]]],
                rel["ratio"]) for rel in model.clock_relations]
     phases = [0] * len(ratios)
-    rows = []
+    guard = _AsyncGuard(model)
+    rows: list[list[int]] = []
     for n in range(cycles):
-        row = []
-        for sig in model.inputs:
-            if sig.name in ticks:
-                row.append(1 if n < reset_cycles else rng.getrandbits(1))
-            elif sig.origin == reset and sig.width == 1:
-                active = n < reset_cycles or rng.random() < 0.02
-                row.append(int(active != reset_active_low))
-            else:
-                row.append(rng.getrandbits(sig.width) if sig.width else 0)
-        # Relations are ordered from their source clocks down. A derived tick
-        # can therefore be the source of another clock at the same instant.
+        def draw(n=n) -> list[int]:
+            row = []
+            for sig in model.inputs:
+                if sig.name in ticks:
+                    row.append(1 if n < reset_cycles else rng.getrandbits(1))
+                elif sig.origin == reset and sig.width == 1:
+                    active = n < reset_cycles or rng.random() < 0.02
+                    row.append(int(active != reset_active_low))
+                else:
+                    row.append(rng.getrandbits(sig.width) if sig.width else 0)
+            # Relations are ordered from their source clocks down. A derived tick
+            # can therefore be the source of another clock at the same instant.
+            at = list(phases)
+            for index, (fast, slow, ratio) in enumerate(ratios):
+                at[index] = (at[index] + row[fast]) % ratio
+                row[slow] = int(row[fast] and at[index] == 0)
+            return row
+        row = guard.choose(draw, rows[-1] if rows else None)
         for index, (fast, slow, ratio) in enumerate(ratios):
             phases[index] = (phases[index] + row[fast]) % ratio
-            row[slow] = int(row[fast] and phases[index] == 0)
         rows.append(row)
     return rows
 
@@ -525,6 +613,11 @@ def compare(model: Model, lean: list[list[str]], rtl: list[list[str]], cycles: i
                         bad = True
                 if bad:
                     res.mismatches.append(f"cycle {n} {name}: model {lv}, RTL {vv}")
+    if res.mismatches and model.async_watch:
+        res.notes.append("the design has asynchronous set/clear or load flops, which the model treats as "
+                         "level-sensitive; an event-driven simulation keeps the old value when such a "
+                         "control is released while another stays asserted, or when AD changes during "
+                         "a load (the random stimulus avoids this; a stimulus file may not)")
     return _mismatch_artifacts(res, model, lean, {"iverilog": rtl}, rows, workdir, vcd_path,
                                design, keep_rtl=keep_rtl)
 

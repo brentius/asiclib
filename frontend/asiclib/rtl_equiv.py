@@ -37,9 +37,13 @@ class RtlEquivResult:
 
 _UNSUPPORTED_OPS = {"div", "mod", "divfloor", "modfloor", "pow", "memRead", "memWrite"}
 _UNSUPPORTED_CELLS = {
-    "$mem", "$mem_v2", "$dlatch", "$adlatch", "$dlatchsr", "$sr", "$dffsr", "$dffsre",
-    "$aldff", "$aldffe", "$div", "$mod", "$divfloor", "$modfloor", "$pow",
+    "$mem", "$mem_v2", "$dlatch", "$adlatch", "$dlatchsr", "$sr",
+    "$div", "$mod", "$divfloor", "$modfloor", "$pow",
 }
+# Flops whose asynchronous controls `async2sync` turns into logic around a `$dff`
+# (the model's level-sensitive semantics; simultaneous set and clear is `x` there,
+# which the miter ignores, and the model's clear-over-set refines).
+_ASYNC_FLOPS = ("$adff", "$adffe", "$dffsr", "$dffsre", "$aldff", "$aldffe")
 _FORMAL = {"$check", "$assert", "$assume", "$cover"}
 
 
@@ -123,7 +127,7 @@ def _elaborate(design: Design, work: Path, timeout: float) -> dict:
         "proc",
         "flatten -noscopeinfo",
         # Keep the original $check triggers and unsupported latch/FF types.
-        "async2sync -nolower t:$adff t:$adffe",
+        "async2sync -nolower " + " ".join(f"t:{t}" for t in _ASYNC_FLOPS),
         "dffunmap",
         "setundef -init -zero",
         "opt_clean",
@@ -325,6 +329,10 @@ def _state_ports(gold: _Module, model: Model, meta: dict,
                     for q, visible, reset in zip(conn[pin], conn["Y"], conn[other]):
                         reset_muxes[q] = (visible, pin, reset, conn["S"])
 
+    # Flop outputs `async2sync` renamed: the RTL net keeps the visible value.
+    async_q = {b for net, info in gold.nets.items() if net.startswith("$auto$async2sync")
+               for b in info["bits"] if isinstance(b, int)}
+
     init_bits = _initial_bits(gold)
     matched: dict[str, dict[int, tuple]] = {name: {} for name in states}
     for name, cell in list(gold.cells.items()):
@@ -351,6 +359,15 @@ def _state_ports(gold: _Module, model: Model, meta: dict,
                 raise _Failure(f"multiple raw RTL flops match {field} bit {offset}")
             if ticks and states[field].clock != domain:
                 raise _Failure(f"clock domain mismatch on {field}")
+            if ticks and not reset and qb in async_q:
+                # set/clear or load logic: when the clock does not tick the next
+                # value is the visible one, the state's named RTL net
+                visible = gold.nets.get(states[field].origin, {}).get("bits", [])
+                if len(visible) != states[field].width or not isinstance(visible[offset], int):
+                    raise Unsupported(f"cannot find the visible value of {field} (asynchronous "
+                                      f"set/clear or load flop without a named output) in a "
+                                      f"multi-clock design")
+                reset = ("visible", visible[offset])
             matched[field][offset] = (qb, db, domain, reset)
         del gold.cells[name]
 
@@ -369,7 +386,10 @@ def _state_ports(gold: _Module, model: Model, meta: dict,
             d = gold.cell("$mux", v.width, A=q, B=d, S=gold.ports[ticks[domain]]["bits"]).copy()
             # The async reset remains active when its clock does not tick.
             for i, (_, _, _, reset) in enumerate(ordered):
-                if reset:
+                if reset and reset[0] == "visible":
+                    d[i] = gold.cell("$mux", 1, A=[reset[1]], B=[ordered[i][1]],
+                                     S=gold.ports[ticks[domain]]["bits"])[0]
+                elif reset:
                     _, pin, value, select = reset
                     a, b = ([d[i]], [value]) if pin == "A" else ([value], [d[i]])
                     d[i] = gold.cell("$mux", 1, A=a, B=b, S=select)[0]

@@ -7,7 +7,8 @@ a formula over those fields, ready to be stated and re-proved in Lean. The
 translation needs no trust: if it diverged from `Cells`, the Lean proof of
 the invariant would fail, never succeed wrongly.
 
-Cells without a compact bit-vector form here (division, `$pow`, memories,
+Small memories are expanded into one bit-vector state per word. Cells
+without a compact bit-vector form here (division, `$pow`, oversized memories,
 signed shift amounts, cut instances) are rejected with `Unsupported`.
 
 The property is the conjunction of the model's `assert` checks; `bad` is its
@@ -27,10 +28,29 @@ properties of the state, so the property is delayed into one extra register
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 from asiclib.errors import Unsupported
-from asiclib.ir import Bus, Check, Model, Node
+from asiclib.ir import Bus, Check, Memory, Model, Node
 
 OK = "asiclib__ok"
+MEMORY_BIT_LIMIT = 1024  # cumulative memory state per checker model
+
+
+def memories_fit(model: Model) -> bool:
+    return sum(mem.size * mem.width for mem in model.memories) <= MEMORY_BIT_LIMIT
+
+
+def memory_words(model: Model) -> Iterator[tuple[Memory, int, str]]:
+    """Yield (memory, array index, BTOR2 state name) in declaration order."""
+    used = {state.name for state in model.states}
+    for mem in model.memories:
+        for index in range(mem.size):
+            name = f"asiclib__mem_{mem.name}_{index}"
+            while name in used:
+                name += "_"
+            used.add(name)
+            yield mem, index, name
 
 
 class _Btor:
@@ -42,6 +62,7 @@ class _Btor:
         self.refs: dict[tuple[str, str], int] = {}
         self.width: dict[tuple[str, str], int] = {}
         self.consts: dict[tuple[int, int], int] = {}
+        self.mem_refs: dict[tuple[str, str], list[int]] = {}
 
     def emit(self, text: str) -> int:
         self.n += 1
@@ -191,13 +212,80 @@ class _Btor:
             return self.uext(acc, 1, y)
         raise Unsupported(f"{n.origin or n.name}: cell `{op}` has no BTOR2 form for the model checker")
 
-    def build(self, cover: Check | None = None, *, delay_cover: bool = False) -> str:
+    # -- memories --------------------------------------------------------------
+
+    def memory_states(self, *, arbitrary_init: bool = False) -> None:
+        if not memories_fit(self.m):
+            bits = sum(mem.size * mem.width for mem in self.m.memories)
+            raise Unsupported(f"memories use {bits} bits; the BTOR2 expansion limit is {MEMORY_BIT_LIMIT} bits")
+        words = [(mem, name, None if arbitrary_init else self.const(mem.width, mem.init[index]))
+                 for mem, index, name in memory_words(self.m)]
+        for mem, name, init in words:
+            sort = self.sort(mem.width)
+            word = self.emit(f"state {sort} {name}")
+            self.mem_refs.setdefault(("s", mem.name), []).append(word)
+            if init is not None:
+                self.emit(f"init {sort} {word} {init}")
+
+    def memory_next(self) -> None:
+        for mem in self.m.memories:
+            words = self.mem_refs[("s", mem.name)]
+            updated = self.mem_refs[("w", mem.next)] if mem.next else words
+            for cur, nxt in zip(words, updated, strict=True):
+                self.emit(f"next {self.sort(mem.width)} {cur} {nxt}")
+
+    def memory_read(self, n: Node) -> int:
+        src, offset, bus = n.args
+        words = self.mem_refs[(src.space, src.name)]
+        addr, aw = self.bus(bus)
+        zero = self.const(n.width, 0)
+
+        def mux(lo: int, hi: int) -> int:
+            if lo == hi:
+                return zero
+            if hi - lo == 1:
+                hit = self.op(1, "eq", addr, self.const(aw, offset + lo))
+                return self.op(n.width, "ite", hit, words[lo], zero)
+            mid = (lo + hi) // 2
+            low = self.op(1, "ult", addr, self.const(aw, offset + mid))
+            return self.op(n.width, "ite", low, mux(lo, mid), mux(mid, hi))
+
+        # The address is unsigned. Words above the address width cannot be selected.
+        return mux(0, max(0, min(len(words), (1 << aw) - offset)))
+
+    def memory_write(self, n: Node) -> list[int]:
+        src, offset, bus, data, enable = n.args
+        words = self.mem_refs[(src.space, src.name)]
+        addr, aw = self.bus(bus)
+        value, w = self.bus(data)
+        en, _ = self.bus(enable)
+        keep = self.op(w, "not", en)
+        incoming = self.op(w, "and", value, en)
+        updated = []
+        for index, word in enumerate(words):
+            if offset + index >= (1 << aw):
+                updated.append(word)
+                continue
+            hit = self.op(1, "eq", addr, self.const(aw, offset + index))
+            merged = self.op(w, "or", self.op(w, "and", word, keep), incoming)
+            updated.append(self.op(w, "ite", hit, merged, word))
+        return updated
+
+    def logic(self, roots: list) -> None:
+        roots = roots + [mem.next for mem in self.m.memories if mem.next]
+        for n in self.m.cone(roots):
+            key = ("w", n.name)
+            if n.op == "memWrite":
+                self.mem_refs[key] = self.memory_write(n)
+            else:
+                self.width[key] = n.width
+                self.refs[key] = self.memory_read(n) if n.op == "memRead" else self.node(n)
+
+    def build(self, cover: Check | None = None, *, delay_cover: bool = False,
+              arbitrary_memory_init: bool = False) -> str:
         m = self.m
         if m.instances:
             raise Unsupported("the model checker runs on the flat model (no cut instances)")
-        if m.memories:
-            raise Unsupported(f"memories ({', '.join(x.name for x in m.memories)}) are not supported by "
-                              f"the model checker yet")
         checks = [cover] if cover is not None else m.asserts()
         if not checks:
             raise Unsupported("the design has no assertions to prove")
@@ -207,6 +295,7 @@ class _Btor:
         inits = {v.name: self.const(v.width, v.init) for v in m.states}  # pono: before the states
         delay = cover is None or delay_cover
         monitor_init = self.const(1, int(cover is None)) if delay else None
+        self.memory_states(arbitrary_init=arbitrary_memory_init)
         for v in m.states:
             self.width[("s", v.name)] = v.width
             self.refs[("s", v.name)] = self.emit(f"state {self.sort(v.width)} {v.name}")
@@ -223,9 +312,8 @@ class _Btor:
             self.emit(f"init {self.sort(v.width)} {sid} {inits[v.name]}")
         assumes = m.assumes()
         roots = [v.next for v in m.states if v.next] + [b for c in checks + assumes for b in (c.en, c.a)]
-        for n in m.cone(roots):
-            self.width[("w", n.name)] = n.width
-            self.refs[("w", n.name)] = self.node(n)
+        self.logic(roots)
+        self.memory_next()
         for v in m.states:
             nid = self.refs[("w", v.next)] if v.next else self.refs[("s", v.name)]
             self.emit(f"next {self.sort(v.width)} {self.refs[('s', v.name)]} {nid}")
@@ -259,8 +347,8 @@ def emit(model: Model) -> str:
     return _Btor(model).build()
 
 
-def emit_cover(model: Model, cover: Check, *, delayed: bool = False) -> str:
-    return _Btor(model).build(cover, delay_cover=delayed)
+def emit_cover(model: Model, cover: Check, *, delayed: bool = False, arbitrary_memory_init: bool = False) -> str:
+    return _Btor(model).build(cover, delay_cover=delayed, arbitrary_memory_init=arbitrary_memory_init)
 
 
 _VERILOG_UNARY = {"not": "~", "neg": "-", "redand": "&", "redor": "|", "redxor": "^"}

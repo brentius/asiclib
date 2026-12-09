@@ -113,15 +113,15 @@ def test_arbiter_example(tmp_path):
 
 
 @needs_tools
-def test_memories_rejected(tmp_path):
-    text = """module m (input clk, input we, input [1:0] a, input [3:0] d, output [3:0] q);
-      reg [3:0] mem [0:3];
+def test_oversize_memories_rejected(tmp_path):
+    text = """module m (input clk, input we, input [7:0] a, input [7:0] d, output [7:0] q);
+      reg [7:0] mem [0:255];
       always @(posedge clk) if (we) mem[a] <= d;
       assign q = mem[a];
-      always @* assert (q != 4'd15 || 1'b1);
+      always @* assert (q != 8'd255 || 1'b1);
     endmodule"""
     model = _model(tmp_path, "m", text)
-    with pytest.raises(Unsupported, match="memories"):
+    with pytest.raises(Unsupported, match="expansion limit"):
         invariant.prove(model, tmp_path / "w")
 
 

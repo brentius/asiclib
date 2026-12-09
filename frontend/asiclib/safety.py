@@ -40,9 +40,9 @@ assumptions and drops its own assertions and covers (they belong to `prove`
 and `covers`; assuming them here would make a safety PASS depend on the
 `prove` step, which is sound only once that step passes).
 
-The model checker does not take memories, so the derived model *abstracts*
-them: each memory read port's data becomes a fresh free input and the
-memory state is dropped. This only adds behaviours, so a proof of the
+The derived model retains memory state within the BTOR2 expansion limit.
+Above the limit, it replaces each memory read with a fresh free input and
+drops the memory state. This only adds behaviours, so a proof of the
 abstraction holds for the design; it is the one step here that Lean does not
 check (the Lean theorem is about the derived model). A refutation, or a
 reached cover, whose cone of influence touches abstracted read data may be
@@ -58,7 +58,7 @@ import re
 import shutil
 import time
 
-from asiclib import audit, cover, invariant
+from asiclib import audit, btor, cover, invariant
 from asiclib.config import Design
 from asiclib.errors import ASIClibError, Unsupported
 from asiclib.ir import Bus, Check, Model, Names, Node, Piece, Ref, Signal, StateVar, _where
@@ -866,7 +866,9 @@ def _fsm_deadlock(base: Model, fsms, work: Path, opts: Options, design: Design |
             obs.append(Obligation("fsm_deadlock", chk.name, origin, "error", register=v.name, state=s))
     if covers:
         model = replace(comb, nodes=comb.nodes + nodes, checks=comb.checks + checks + covers)
-        results = cover.run(model, work / "deadlock", 0, opts.cover_timeout)
+        # Known initial values would exclude contexts relevant to this one-step query.
+        results = cover.run(model, work / "deadlock", 0, opts.cover_timeout,
+                            arbitrary_memory_init=bool(model.memories))
         pending = iter(o for o in obs if o.status != "terminal")
         for r in results:
             ob = next(pending)
@@ -894,7 +896,9 @@ def run(model: Model, workdir: str | Path, options: Options | None = None, *,
         shutil.rmtree(work / sub, ignore_errors=True)
     result = SafetyResult()
     log: list[str] = []
-    base, havoc = _abstract(model)
+    if model.instances:
+        raise Unsupported("safety checks run on the flat model (no cut instances)")
+    base, havoc = (replace(model, checks=model.assumes()), {}) if btor.memories_fit(model) else _abstract(model)
     result.abstracted = sorted({m.origin for m in model.memories if m.name in set(havoc.values())})
     b = _Builder(base)
     goals: list[_Goal] = []

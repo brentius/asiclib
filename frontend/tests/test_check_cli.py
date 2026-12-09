@@ -63,14 +63,14 @@ def test_check_json_report_and_step_selection(design_file, net, tmp_path, capsys
 
 
 def test_unsupported_cell_stops_at_inventory(design_file, net, monkeypatch, tmp_path, capsys):
-    net["modules"]["t"]["cells"] = {"ff": {"type": "$dffsr"}}
+    net["modules"]["t"]["cells"] = {"ff": {"type": "$fsm"}}
     monkeypatch.setattr(yosys, "elaborate", lambda *_: Netlist.from_json(net, top="t"))
     work = tmp_path / "work"
     assert main(["check", str(design_file), "--json", "--workdir", str(work)]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is False
     assert [(s["name"], s["status"]) for s in report["steps"]] == [("inventory", "FAIL")]
-    assert "$dffsr" in report["steps"][0]["log"]
+    assert "$fsm" in report["steps"][0]["log"]
     assert (work / "report" / "report.json").is_file()
 
 

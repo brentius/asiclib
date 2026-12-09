@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Model `$dffsr`/`$dffsre` (per-bit asynchronous set/clear), `$aldff`/`$aldffe` (asynchronous load) and `$dlatchsr`/`$sr` set/reset latches across every backend, by lowering them onto existing nodes; registers on both clock edges are rejected with an error that names one of each.
+- Support memories in `prove`, `interfaces`, `covers`, non-vacuity and `safety`: memories of up to 1024 bits in total are expanded into one model-checker state per word, and the invariant is re-proved in Lean through new `ASIClib.MemInvariant` lemmas. `safety` only abstracts memories above that limit.
+- Let the Lean re-proof see through `^vec`/`~^vec` (`$reduce_xor`/`$reduce_xnor`), `$bmux`, `$demux` and `$lut`, which `bv_decide` used to treat as opaque (LEAN FAILED on correct designs).
 - Add the `safety` step and `asiclib safety`: Lean-re-proved memory address-range and unique-case one-hot obligations, FSM state reachability (warnings) and definite deadlock detection, configured by `[safety]`.
 - Add an incremental result cache for `asiclib check` (PASS results keyed on every input, tool and Lean library version; `--no-cache`, `--cache-dir`, `asiclib cache info|clear`).
 - Add an opt-in persistent Lean worker daemon (`asiclib worker start|stop|status`) and SARIF 2.1.0 output (`asiclib check --sarif`).

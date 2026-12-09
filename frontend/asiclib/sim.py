@@ -410,7 +410,9 @@ class _Gen:
 
     # -- the function -------------------------------------------------------------------
 
-    def source(self) -> str:
+    def source(self, final: bool = False) -> str:
+        """`_run(rows, S, MEM)`; with `final`, it also returns the state and the
+        memories after the last row (for `Stepper`)."""
         m = self.model
         roots: list[str] = [v.next for v in m.states if v.next]
         roots += [x.next for x in m.memories if x.next]
@@ -453,17 +455,53 @@ class _Gen:
         if targets:
             lines.append("        " + "".join(f"{t}, " for t in targets) + "= "
                          + "".join(f"{v}, " for v in values))
-        lines.append("    return out")
+        if final:
+            lines.append("    return out, (" + "".join(f"s{k}, " for k in range(n_st)) + "), ("
+                         + "".join(f"m{k}, " for k in range(n_mem)) + ")")
+        else:
+            lines.append("    return out")
         return "\n".join(lines) + "\n"
 
 
-def _compile(model: Model, probes: Mapping[str, tuple[Ref, int]]):
+def _compile(model: Model, probes: Mapping[str, tuple[Ref, int]], final: bool = False):
     gen = _Gen(model, probes)
-    src = gen.source()
+    src = gen.source(final)
     scope = dict(_HELPERS)
     scope.update(gen.consts)
     exec(compile(src, f"<asiclib.sim {model.name}>", "exec"), scope)
     return scope["_run"], gen
+
+
+class Stepper:
+    """A flat model stepped one input row at a time from `init`: `peek(row)`
+    gives the state before the step and the probe bits on that cycle without
+    stepping; `commit()` takes the step `peek` computed. For stimulus generation
+    that depends on the model's internal values (`difftest.stimulus`)."""
+
+    def __init__(self, model: Model, probes: Mapping[str, tuple[Ref, int]]):
+        if not can_simulate(model):
+            raise Unsupported("the simulator needs a flat model with modelled ops")
+        self.probes = dict(probes)
+        self._run, gen = _compile(model, self.probes, final=True)
+        self._masks = [_mask(s.width) for s in model.inputs]
+        self.S = tuple(v.init & _mask(v.width) for v in model.states)
+        self.MEM = tuple(list(words) for words in gen.mem_init)
+        self._pending = None
+
+    def peek(self, row: Sequence[int]) -> tuple[tuple, tuple]:
+        """(the state values, the probe bits) on the cycle `row` is applied."""
+        vals = [abs(int(v)) & m for v, m in zip(row, self._masks)]
+        vals += [0] * (len(self._masks) - len(vals))
+        out, S, MEM = self._run([vals], self.S, self.MEM)
+        self._pending = (S, MEM)
+        n_st = len(self.S)
+        return out[0][:n_st], out[0][n_st:]
+
+    def commit(self) -> None:
+        if self._pending is None:
+            raise ASIClibError("Stepper.commit without a peek")
+        self.S, self.MEM = self._pending
+        self._pending = None
 
 
 def state_probe_trace(model: Model, rows: Sequence[Sequence[int]],

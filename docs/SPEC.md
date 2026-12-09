@@ -15,9 +15,9 @@ restrictions.
 
 | Area | Supported scope and limits |
 |---|---|
-| RTL models | Supported Yosys word-level combinational logic, flip-flops and `$mem_v2` memories with supported read ports and synchronous writes. Multiple drivers, tri-state or inout ports, combinational cycles, set/reset latches, flops with separate asynchronous set and reset, and asynchronous-load flops are outside the model. |
+| RTL models | Supported Yosys word-level combinational logic, flip-flops and `$mem_v2` memories with supported read ports and synchronous writes. Flops with asynchronous reset, per-bit asynchronous set/clear (`$dffsr`, `$dffsre`) or asynchronous load (`$aldff`, `$aldffe`), and set/reset latches (`$dlatchsr`, `$sr`) are modelled. Multiple drivers, tri-state or inout ports, combinational cycles, and registers on both edges of one clock are outside the model. |
 | Clocks and latches | Single-clock stepping, declared rising-edge clock domains, and supported declared clock gates. General level-sensitive latches require an acyclic transparent network in a single-clock or clockless design. Declared clock ratios apply to assertions and generated simulation stimulus. Cuts, revision equivalence and netlist equivalence reject those ratios. |
-| Assertions and interfaces | Safety proofs for supported embedded assertions and the listed valid/ready, request/acknowledge, APB, AXI-Lite (including bounded response ordering), AXI4-Stream, classic Wishbone, Gray-pointer CDC and sampled SPI rules. The model checker requires a flat design and has a narrower cell subset, including a restriction on memories. Liveness, coverage, full protocol compliance and physical timing are outside this scope. |
+| Assertions and interfaces | Safety proofs for supported embedded assertions and the listed valid/ready, request/acknowledge, APB, AXI-Lite (including bounded response ordering), AXI4-Stream, classic Wishbone, Gray-pointer CDC and sampled SPI rules. The model checker requires a flat design and has a narrower cell subset; it expands memories of up to 1024 bits in total into one state per word, and rejects larger ones. Liveness, coverage, full protocol compliance and physical timing are outside this scope. |
 | Equivalence | Supported hierarchy cuts, revisions or views with compatible ports and state, and Liberty-based gate netlists with supported cells and a provable state correspondence. Gate-level state uses one-bit elements. Memory macros in gate netlists use declared blackbox boundaries with matching interfaces. Proofs at those boundaries concern port behavior under the modelled inputs. |
 
 The model describes sampled digital behavior. It uses the initial-state and
@@ -347,7 +347,9 @@ checked.
   when the gate's enable was high. A latch on a gated clock is a register in the
   gate's root domain for the same reason.
 - **Level-sensitive latches.** For a general `$dlatch` or `$adlatch`, the
-  output reads `en ? D : q` before the edge. Flip-flops and memories update
+  output reads `en ? D : q` before the edge. A set/reset latch (`$dlatchsr`,
+  or `$sr`, which has no enable) reads `((en ? D : q) | set) & ~clr` per bit;
+  `$dlatchsr` is a general latch only, never a clock-gate latch. Flip-flops and memories update
   on the edge, and the latch network settles again with the current inputs
   still applied. A latch that closes at the edge retains its pre-edge value.
   Both enable polarities are supported, and an `$adlatch`'s asynchronous clear
@@ -367,6 +369,17 @@ checked.
   asserted, a register reads as its reset value; the next step keeps that value,
   because an asserted asynchronous reset dominates the tick. (A synchronous
   reset needs its clock's tick, as in the RTL.)
+- **Asynchronous set/clear and load** follow the same rule. A `$dffsr` or
+  `$dffsre` bit reads as 0 while its clear is asserted, else as 1 while its set
+  is asserted (clear wins, as in Yosys's `simlib`), and the next step keeps
+  that value. Each bit has its own set and clear, with their cell polarities. An
+  `$aldff` or `$aldffe` reads `AD` while `ALOAD` is asserted, and keeps it at the
+  next step. A clock enable (`$dffsre`, `$aldffe`) only gates the tick. These
+  cells are lowered onto ordinary `and`/`or`/`not`/`mux` nodes, so every backend
+  and the Lean model share one definition.
+- **Clock edges.** All flip-flops and memory ports are clocked on the same
+  edge. A design with both rising- and falling-edge registers is rejected, and
+  the error names one of each.
 - **The reset step** fixes the declared reset input to its active value in each
   of `[check] reset_cycles` cycles and proves which register bits end at a
   constant; `asiclib` reports the others. Ticks are free inputs, exactly as in
@@ -401,9 +414,11 @@ A PASS is only as good as:
 4. **The gate-level inputs**, including Yosys's interpretation of the supplied
    Liberty cell models and the configured clock-gate and blackbox boundaries.
    These inputs determine the model a netlist proof checks.
-5. **For the `safety` step on designs with memories, the memory abstraction**
-   (`asiclib.safety`). The model checker has no memories, so the derived model
-   replaces each memory's read data with a free input. That only adds
+5. **For the `safety` step on designs whose memories exceed the expansion
+   limit, the memory abstraction** (`asiclib.safety`). Memories of up to 1024
+   bits in total are expanded word by word and re-proved in Lean against the
+   real memory model. Above that limit, the derived model replaces each
+   memory's read data with a free input. That only adds
    behaviours, so an invariant for the derived model holds for the design, but
    Lean checks the derived model, not this transformation. A counterexample
    that depends on the free read data is reported as UNKNOWN, never as FAIL.

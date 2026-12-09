@@ -25,12 +25,14 @@ $add $sub $mul $div $mod $divfloor $modfloor $pow
 $mux $pmux $bmux $demux $bwmux $concat $slice $lut $sop
 """.split())
 
-# Registers the single-clock model handles directly.
-REGISTERS = frozenset({"$dff", "$adff"})
+# Edge-triggered flip-flops, with level-sensitive asynchronous controls: reset
+# (`$adff`), per-bit set/clear (`$dffsr`, `$dffsre`) and load (`$aldff`, `$aldffe`).
+REGISTERS = frozenset({"$dff", "$adff", "$dffsr", "$dffsre", "$aldff", "$aldffe"})
 
 # Level-sensitive latches (`$dlatch`, `$adlatch`): a register in the clock-event
-# model, on a gated clock or as a general transparent latch (M6).
-LATCHES = frozenset({"$dlatch", "$adlatch"})
+# model, on a gated clock or as a general transparent latch (M6). Set/reset
+# latches (`$dlatchsr`, and `$sr` with no enable) are general latches only.
+LATCHES = frozenset({"$dlatch", "$adlatch", "$dlatchsr", "$sr"})
 
 # Word-level memories (`$mem_v2`; `$mem` needs `memory_collect`).
 MEMORIES = frozenset({"$mem_v2", "$mem"})
@@ -41,14 +43,8 @@ $assert $assume $cover $live $fair $check
 $anyconst $anyseq $allconst $allseq $anyinit $initstate
 """.split())
 
-# Need a later milestone: set/reset latches, set/reset and load flops, ...
+# Need a later milestone: global-clock flops, FSM cells, ...
 LATER = {
-    "$dlatchsr": "set/reset latch (clock-event model)",
-    "$sr": "set/reset latch (clock-event model)",
-    "$dffsr": "flop with async set and reset",
-    "$dffsre": "flop with async set and reset",
-    "$aldff": "flop with async load",
-    "$aldffe": "flop with async load",
     "$ff": "global-clock flop (formal designs)",
     "$fsm": "extracted FSM (do not run fsm passes)",
     "$tribuf": "tri-state buffer (4-state mode)",
@@ -124,7 +120,9 @@ def _module_report(netlist: Netlist, module: Module, gates: dict | None = None,
                 register_bits += len(cell.connections.get("Q", ()))
                 if cell.type in LATCHES:
                     if cell.connections.get("EN") in root:
-                        if cell.param("EN_POLARITY"):
+                        if cell.type == "$dlatchsr":
+                            issues.append(f"{cell.type}: set/reset latch on a gated clock")
+                        elif cell.param("EN_POLARITY"):
                             gated_latches[cell.type] += 1
                         else:
                             issues.append(f"{cell.type}: latch transparent while a gated clock is low")
@@ -135,8 +133,10 @@ def _module_report(netlist: Netlist, module: Module, gates: dict | None = None,
                 clock = (root.get(clk, clk), cell.param("CLK_POLARITY"))
                 if clock not in clocks:
                     clocks.append(clock)
-                if cell.type == "$adff":
-                    arst = (cell.connections.get("ARST"), cell.param("ARST_POLARITY"))
+                async_pins = {"$adff": ("ARST",), "$dffsr": ("SET", "CLR"), "$dffsre": ("SET", "CLR"),
+                              "$aldff": ("ALOAD",), "$aldffe": ("ALOAD",)}.get(cell.type, ())
+                for pin in async_pins:  # each distinct (net, polarity) asynchronous control
+                    arst = (cell.connections.get(pin), cell.param(f"{pin}_POLARITY"))
                     if arst not in resets:
                         resets.append(arst)
             elif kind == "memory":

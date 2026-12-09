@@ -46,21 +46,23 @@ class CoverResult:
         }
 
 
-def _write_vcd(model: Model, path: Path, states: list[Values], inputs: list[Values]) -> None:
+def _write_vcd(model: Model, path: Path, states: list[Values], inputs: list[Values], *, replay: bool) -> None:
     input_rows = [[frame.get(sig.name) for sig in model.inputs] for frame in inputs]
-    if any(len(frame) < len(model.states) for frame in states) and sim.can_simulate(model) and all(
+    if replay and any(sig.name not in frame for frame in states for sig in model.states) and sim.can_simulate(model) and all(
             isinstance(value, int) for row in input_rows for value in row):
         replayed, _ = sim.state_probe_trace(model, input_rows)
         states = [replay | witness for replay, witness in zip(replayed, states, strict=True)]
     signals = [vcd.signal_var("model.input", sig) for sig in model.inputs]
-    signals += [vcd.signal_var("model.state", sig) for sig in model.states]
-    rows = ([*row, *(state.get(sig.name) for sig in model.states)]
+    state_signals = [*model.states, *invariant.memory_signals(model).values()]
+    signals += [vcd.signal_var("model.state", sig) for sig in state_signals]
+    rows = ([*row, *(state.get(sig.name) for sig in state_signals)]
             for row, state in zip(input_rows, states, strict=True))
     clock = vcd.model_clock(model) if model.clock else None
     vcd.write_vcd(path, signals, rows, clock=clock, negedge=model.negedge)
 
 
-def _search(model: Model, check: Check, prefix: Path, bound: int, timeout: float) -> CoverResult:
+def _search(model: Model, check: Check, prefix: Path, bound: int, timeout: float,
+            arbitrary_memory_init: bool) -> CoverResult:
     result = CoverResult(check.name, check.origin, "error", bound)
     witness = prefix.with_suffix(".witness")
     waveform = prefix.with_suffix(".vcd")
@@ -71,7 +73,7 @@ def _search(model: Model, check: Check, prefix: Path, bound: int, timeout: float
         for engine in invariant.BMC_ENGINES:
             delayed = engine == "pono"
             src = prefix.with_suffix(".pono.btor" if delayed else ".btor")
-            problem = btor.emit_cover(model, check, delayed=delayed)
+            problem = btor.emit_cover(model, check, delayed=delayed, arbitrary_memory_init=arbitrary_memory_init)
             src.write_text(problem, encoding="utf-8")
             answer = invariant.run_bmc(src, engine, bound + int(delayed), timeout)
             if answer.status == "error":
@@ -96,10 +98,12 @@ def _search(model: Model, check: Check, prefix: Path, bound: int, timeout: float
 
             inputs = [{name: value(bits) for name, bits in input_frames[n].items()}
                       for n in range(cycle + 1)]
-            states = [{sig.name: value(state_frames[n][sig.name]) for sig in model.states
-                       if sig.name in state_frames.get(n, {})} for n in range(cycle + 1)]
-            states[0] = {sig.name: sig.init for sig in model.states} | states[0]
-            _write_vcd(model, waveform, states, inputs)
+            regs = {sig.name: sig for sig in model.states}
+            names = regs | invariant.memory_signals(model)
+            states = [{names[symbol].name: value(bits) for symbol, bits in state_frames.get(n, {}).items()
+                       if symbol in names} for n in range(cycle + 1)]
+            states[0] = {sig.name: sig.init for sig in (regs if arbitrary_memory_init else names).values()} | states[0]
+            _write_vcd(model, waveform, states, inputs, replay=not arbitrary_memory_init)
             result.status = "reached"
             result.cycle = cycle
             result.vcd = waveform
@@ -112,7 +116,8 @@ def _search(model: Model, check: Check, prefix: Path, bound: int, timeout: float
     return result
 
 
-def run(model: Model, workdir: str | Path, bound: int = DEFAULT_BOUND, timeout: float = 60) -> list[CoverResult]:
+def run(model: Model, workdir: str | Path, bound: int = DEFAULT_BOUND, timeout: float = 60, *,
+        arbitrary_memory_init: bool = False) -> list[CoverResult]:
     """Search each cover independently, in model order, through cycle `bound`."""
     if bound < 0:
         raise ASIClibError("cover bound must be nonnegative")
@@ -132,4 +137,5 @@ def run(model: Model, workdir: str | Path, bound: int = DEFAULT_BOUND, timeout: 
         used.add(name.casefold())
         prefixes.append(work / name)
     with ThreadPoolExecutor(max_workers=min(4, len(checks))) as pool:
-        return list(pool.map(lambda check, prefix: _search(model, check, prefix, bound, timeout), checks, prefixes))
+        return list(pool.map(lambda check, prefix: _search(model, check, prefix, bound, timeout,
+                                                          arbitrary_memory_init), checks, prefixes))

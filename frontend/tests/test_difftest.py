@@ -200,10 +200,9 @@ def test_mutant_is_caught(tmp_path):
 
 @needs_tools
 @pytest.mark.parametrize("text, message", [
-    ("module t(input clk, input set, input reset, input d, output reg q);"
-     " always @(posedge clk or posedge set or posedge reset)"
-     "   if (set) q <= 1'b1; else if (reset) q <= 1'b0; else q <= d; endmodule",
-     r"cell kind \$dffsr is not modelled"),
+    ("module t(input clk, input d, output reg q, output reg r);"
+     " always @(posedge clk) q <= d; always @(negedge clk) r <= d; endmodule",
+     "both clock edges"),
     ("module t(input c1, input c2, input d, output reg q, output reg r);"
      " always @(posedge c1) q <= d; always @(posedge c2) r <= d; endmodule", "clock"),
     ("module t(input a, output y); wire w; assign w = ~(w & a); assign y = w; endmodule",

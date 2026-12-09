@@ -3,6 +3,7 @@ import ASIClib.Protocol
 import ASIClib.Refine
 import ASIClib.Equiv
 import ASIClib.Invariant
+import ASIClib.MemInvariant
 import ASIClib.Scenario
 import ASIClib.Loop
 import ASIClib.Expect

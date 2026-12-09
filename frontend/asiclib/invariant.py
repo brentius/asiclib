@@ -29,7 +29,7 @@ import time
 from asiclib import audit, btor, difftest, emit_lean, lean_worker, sim, tools, vcd
 from asiclib.config import Design
 from asiclib.errors import ASIClibError, Unsupported
-from asiclib.ir import Model
+from asiclib.ir import Model, StateVar
 
 ABC_ENGINE = "abc-pdr"
 ENGINES = ("mbic3", "ic3bits", ABC_ENGINE)
@@ -118,12 +118,13 @@ def _abc_invariant(pla: str, latches: list[_AbcLatch], folded: bool) -> str:
     if (len(labels) != count or headings.get(".i") != [str(count)] or headings.get(".o") != ["1"]
             or headings.get(".p") != [str(len(rows))] or lines[-1:] != [[".e"]]):
         raise Unsupported("ABC PLA does not describe the expected latch set")
+    numbered = all(re.fullmatch(r"lo\d+", label) and int(label[2:]) == k for k, label in enumerate(labels))
     if folded:
         # With sequential cleanup disabled, fold copies the original latches
         # in order and appends one zero-initialized constraint-violation latch.
-        if any(not re.fullmatch(r"lo\d+", label) or int(label[2:]) != k for k, label in enumerate(labels)):
+        if not numbered:
             raise Unsupported("ABC folded PLA latch order could not be established")
-    else:
+    elif not numbered:
         for label, latch in zip(labels, latches, strict=True):
             if label != latch.symbol and not ("[" not in latch.symbol and label == latch.symbol + "[0]"):
                 raise Unsupported(f"ABC PLA latch {label!r} disagrees with the AIGER latch map")
@@ -148,7 +149,8 @@ def _run_abc(model: Model, src: Path, yosys: Path, abc: Path, timeout: float, ru
     start = time.monotonic()
     rtl, wires = btor.assertion_verilog(src.read_text(encoding="utf-8"))
     expected = {(state.name, state.width, state.init) for state in model.states} | {(btor.OK, 1, 1)}
-    if (set(wires.values()) != expected or len(wires) != len(model.states) + 1
+    expected.update((symbol, mem.width, mem.init[index]) for mem, index, symbol in btor.memory_words(model))
+    if (set(wires.values()) != expected or len(wires) != len(expected)
             or len({name for name, _, _ in wires.values()}) != len(wires)):
         raise Unsupported("ABC state declarations disagree with the model")
     work = src.parent / "abc"
@@ -156,9 +158,12 @@ def _run_abc(model: Model, src: Path, yosys: Path, abc: Path, timeout: float, ru
     pla = work / "inv.pla"
     pla.unlink(missing_ok=True)
     (work / "design.v").write_text(rtl, encoding="utf-8")
+    # Named AIGER latches with several Verilog aliases become several PLA
+    # labels for the same column. The vmap already recovers the model names.
+    symbols = "" if model.memories else "-symbols "
     script = ("read_verilog -formal design.v; hierarchy -top asiclib_checker; proc; chformal -lower; "
               "opt_expr; techmap; opt_expr; aigmap; "
-              "write_aiger -I -zinit -symbols -vmap design.vmap design.aig")
+              f"write_aiger -I -zinit {symbols}-vmap design.vmap design.aig")
     code, out = run([yosys, "-Q", "-q", "-p", script], work, timeout)
     if code != 0:
         return out
@@ -350,7 +355,8 @@ def parse_witness(btor_text: str, witness: str) -> tuple[dict[int, dict[str, str
     """Map input and state frame indexes to the corresponding BTOR2 declarations.
 
     Each kind has its own declaration order. Optional solver decorations such
-    as in__data@2 and count#0 do not affect the mapping.
+    as in__data@2 and count#0 do not affect the mapping. Expanded memory words
+    are ordinary state declarations and use the same mapping.
     """
     names: dict[str, list[str]] = {"@": [], "#": []}
     for line in btor_text.splitlines():
@@ -389,6 +395,12 @@ def parse_witness(btor_text: str, witness: str) -> tuple[dict[int, dict[str, str
     raise ValueError("the model checker did not return a complete BTOR2 witness")
 
 
+def memory_signals(model: Model) -> dict[str, StateVar]:
+    """Map flat witness symbols to the address-labelled signals in a waveform."""
+    return {symbol: StateVar(f"{mem.name}[{mem.offset + index}]", mem.width, mem.origin, mem.init[index])
+            for mem, index, symbol in btor.memory_words(model)}
+
+
 def _counterexample_trace(model: Model, inputs: dict[int, dict[str, str]],
                           states: dict[int, dict[str, str]]):
     count = max([*inputs, *states]) + 1
@@ -410,7 +422,7 @@ def _counterexample_trace(model: Model, inputs: dict[int, dict[str, str]],
     observable = [all(node.op in sim.SUPPORTED_OPS for node in model.cone([bus]))
                   for _, bus in model.outputs]
     buses += [bus for (_, bus), supported in zip(model.outputs, observable) if supported]
-    nodes = model.cone(buses + [sig.next for sig in initial if sig.next])
+    nodes = model.cone(buses + [sig.next for sig in [*initial, *model.memories] if sig.next])
     observed = replace(model, states=initial, nodes=nodes)
     bits = dict.fromkeys((piece.ref, bit) for bus in buses for piece in bus if piece.ref
                          for bit in range(piece.lo, piece.lo + piece.length))
@@ -440,6 +452,12 @@ def _counterexample_trace(model: Model, inputs: dict[int, dict[str, str]],
         {"name": c.name, "origin": c.origin} for c in checks
         if read(c.en, fail_cycle) and not read(c.a, fail_cycle)]
     state_rows[0].update({name: value for name, value in state0.items() if name in state_rows[0]})
+    mem_signals = memory_signals(model)
+    for cycle, row in enumerate(state_rows):
+        raw = states.get(cycle, {})
+        row.update({sig.name: raw[symbol] for symbol, sig in mem_signals.items() if symbol in raw})
+    for sig in mem_signals.values():
+        state_rows[0].setdefault(sig.name, format(sig.init, f"0{sig.width}b"))
     return shown, rows, state_rows, outputs, initial, fail_cycle, failing
 
 
@@ -475,6 +493,9 @@ class _ToLean:
         names = emit_lean.state_names(model)
         self.vars = {v.name: (f"s.{emit_lean.field_path(names, v.name, str)}", v.width)
                      for v in model.states}
+        for mem, index, symbol in btor.memory_words(model):
+            field = emit_lean.field_path(names, mem.name, str)
+            self.vars[symbol] = (f"(MemInvariant.memWord s.{field} {index})", mem.width)
         self.vars[btor.OK] = ("(1#1)", 1)
         self.lets = 0
 
@@ -622,6 +643,37 @@ def to_lean(model: Model, term: str) -> str:
 # The certificate
 
 
+def _memory_cert(model: Model, ns: str, inv_lean: str, defs: list[str], pre: str) -> list[str]:
+    paths = emit_lean.field_paths(emit_lean.state_names(model))
+    shapes = [f"decide (s.{paths[mem.name]}.size = {mem.size})" for mem in model.memories]
+    sized_inv = "invBits s"
+    for shape in reversed(shapes):
+        sized_inv = f"{shape} && ({sized_inv})"
+    sizes = [f"hmem{k}" for k in range(len(shapes))]
+    unfold = ", ".join(["invBits", *defs])
+    shape_proof = [f"  · model_reduce [{', '.join(defs)}]\n"
+                   f"    simpa only [MemInvariant.size_memWrite] using {hyp}" for hyp in sizes]
+    premises = "hassm hinv" if pre else "hinv"
+    split_shapes = [f"  intro {premises}",
+                    "  simp only [inv, Bool.and_eq_true, decide_eq_true_eq] at hinv ⊢",
+                    f"  rcases hinv with ⟨{', '.join([*sizes, 'hinv'])}⟩"]
+    bit_proof = [f"revert {premises}", f"model_reduce [{unfold}]",
+                 "try simp only [cells_bv, Nat.reduceAdd, Nat.reduceLT, Nat.reducePow, Nat.reduceLeDiff, "
+                 f"ite_true, ite_false, {', '.join(sizes)}]",
+                 f"clear {' '.join(sizes)}", "mem_inv_widths", "inv_decide"]
+    return ["/-- The model checker's invariant over registers and memory words. -/",
+            "def invBits (s : State) : Bool :=", f"  {inv_lean}", "",
+            "/-- The invariant also fixes the length of every model memory. -/",
+            "def inv (s : State) : Bool :=", f"  {sized_inv}", "",
+            "theorem inv_init : inv init = true := by",
+            f"  model_reduce [inv, {unfold}, {ns}.init]", "  decide", "",
+            f"theorem inv_step (s : State) (i : Input) : {pre}inv s = true → inv (next s i) = true := by",
+            *split_shapes, f"  refine ⟨{', '.join(['?_'] * (len(sizes) + 1))}⟩",
+            *shape_proof, "  · " + "\n    ".join(bit_proof), "",
+            f"theorem inv_prop (s : State) (i : Input) : {pre}inv s = true → prop s i = true := by",
+            *split_shapes, *(f"  {line}" for line in bit_proof), ""]
+
+
 def emit_cert(model: Model, ns: str, inv_lean: str, defs: list[str], engine: str,
               imports: tuple[str, ...] = ()) -> str:
     unfold = ", ".join(["inv"] + defs)
@@ -630,17 +682,21 @@ def emit_cert(model: Model, ns: str, inv_lean: str, defs: list[str], engine: str
              f"  Generated by asiclib from `{model.top}`: an inductive invariant found by "
              f"{'ABC PDR' if engine == ABC_ENGINE else f'pono ({engine})'}, re-proved in Lean. Do not edit.",
              "-/"]
-    lines += [f"import {m}" for m in imports] + ["import ASIClib.Invariant", ""]
+    library = "ASIClib.MemInvariant" if model.memories else "ASIClib.Invariant"
+    lines += [f"import {m}" for m in imports] + [f"import {library}", ""]
     lines += ["set_option autoImplicit false", "set_option maxRecDepth 100000", "set_option maxHeartbeats 0",
-              "set_option linter.all false", "", f"namespace {ns}.Inv", "", f"open ASIClib {ns}", "",
-              "/-- The invariant, from the model checker. -/",
-              "def inv (s : State) : Bool :=", f"  {inv_lean}", "",
-              "theorem inv_init : inv init = true := by",
-              f"  model_reduce [{unfold}, {ns}.init]", "  inv_decide", "",
-              f"theorem inv_step (s : State) (i : Input) : {pre}inv s = true → inv (next s i) = true := by",
-              f"  model_reduce [{unfold}]", "  inv_decide", "",
-              f"theorem inv_prop (s : State) (i : Input) : {pre}inv s = true → prop s i = true := by",
-              f"  model_reduce [{unfold}]", "  inv_decide", ""]
+              "set_option linter.all false", "", f"namespace {ns}.Inv", "", f"open ASIClib {ns}", ""]
+    if model.memories:
+        lines += _memory_cert(model, ns, inv_lean, defs, pre)
+    else:
+        lines += ["/-- The invariant, from the model checker. -/",
+                  "def inv (s : State) : Bool :=", f"  {inv_lean}", "",
+                  "theorem inv_init : inv init = true := by",
+                  f"  model_reduce [{unfold}, {ns}.init]", "  inv_decide", "",
+                  f"theorem inv_step (s : State) (i : Input) : {pre}inv s = true → inv (next s i) = true := by",
+                  f"  model_reduce [{unfold}]", "  inv_decide", "",
+                  f"theorem inv_prop (s : State) (i : Input) : {pre}inv s = true → prop s i = true := by",
+                  f"  model_reduce [{unfold}]", "  inv_decide", ""]
     if model.assumes():
         lines += ["/-- **Every assertion holds on every cycle** of a run that meets the assumptions. -/",
                   "theorem always (stim : Nat → Input)",
@@ -723,7 +779,8 @@ def _refutation(model: Model, checker: CheckerResult, work: Path, workdir, timeo
         if path == target / "cex_tb.v":
             raise ValueError("waveform and replay must have different paths")
         path.parent.mkdir(parents=True, exist_ok=True)
-        vcd.write_model_vcd(path, model, shown, states, outputs)
+        waveform_model = replace(model, states=[*model.states, *memory_signals(model).values()])
+        vcd.write_model_vcd(path, waveform_model, shown, states, outputs)
         result.vcd_path = str(path)
     except Exception as exc:
         result.artifact_warnings.append(f"could not write counterexample VCD: {exc}")
@@ -775,7 +832,10 @@ def prove(model: Model, workdir=None, timeout: float = 600, check_vacuity: bool 
             expected = (f"∀ (stim : Nat → {ns}.Input) (n : Nat), "
                         f"{ns}.prop ({ns}.machine.stateAt stim {ns}.init n) (stim n) = true")
         audit_cmd = audit.audit_line(f"{ns}.Inv.always", expected_type=expected)
-        bundle = ["import ASIClib.Invariant", "import ASIClib.Audit"] + \
+        # The worker has already imported the umbrella module. A standalone
+        # certificate keeps its explicit MemInvariant import.
+        library = "ASIClib" if model.memories else "ASIClib.Invariant"
+        bundle = [f"import {library}", "import ASIClib.Audit"] + \
             [l for l in mtext.splitlines() if not l.startswith("import ")] + \
             [l for l in cert.splitlines() if not l.startswith("import ")] + ["", audit_cmd]
         text = "\n".join(l for l in mtext.splitlines() if l.startswith("import ")) + "\n" + "\n".join(bundle) + "\n"
