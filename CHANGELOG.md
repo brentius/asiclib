@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prove designs with division and modulo (`$div`, `$mod`, `$divfloor`, `$modfloor`; signed and unsigned) and signed shift amounts (`$shift`/`$shiftx` with a signed `B`, e.g. `r[k +: 4]` with a signed `k`): the BTOR2 emitter encodes them, and new `cells_bv` rewrites in `ASIClib.Equiv` let `bv_decide` bit-blast them in the Lean re-proof. Signed `$divfloor` and `$pow` remain unsupported by the model checker.
+- Fix LEAN FAILED on correct designs with mixed-width comparisons or right shifts (`$lt`/`$le`/`$gt`/`$ge`/`$eq`/`$ne` with operands of different widths, `$shr`/`$sshr` whose output and input widths differ): their `max` widths are now resolved before `bv_decide`, which used to abstract them as opaque atoms.
 - Model `$dffsr`/`$dffsre` (per-bit asynchronous set/clear), `$aldff`/`$aldffe` (asynchronous load) and `$dlatchsr`/`$sr` set/reset latches across every backend, by lowering them onto existing nodes; registers on both clock edges are rejected with an error that names one of each.
 - Support memories in `prove`, `interfaces`, `covers`, non-vacuity and `safety`: memories of up to 1024 bits in total are expanded into one model-checker state per word, and the invariant is re-proved in Lean through new `ASIClib.MemInvariant` lemmas. `safety` only abstracts memories above that limit.
 - Let the Lean re-proof see through `^vec`/`~^vec` (`$reduce_xor`/`$reduce_xnor`), `$bmux`, `$demux` and `$lut`, which `bv_decide` used to treat as opaque (LEAN FAILED on correct designs).

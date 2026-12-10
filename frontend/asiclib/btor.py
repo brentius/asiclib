@@ -7,9 +7,11 @@ a formula over those fields, ready to be stated and re-proved in Lean. The
 translation needs no trust: if it diverged from `Cells`, the Lean proof of
 the invariant would fail, never succeed wrongly.
 
-Small memories are expanded into one bit-vector state per word. Cells
-without a compact bit-vector form here (division, `$pow`, oversized memories,
-signed shift amounts, cut instances) are rejected with `Unsupported`.
+Small memories are expanded into one bit-vector state per word. Division and
+modulo are written as the `BitVec` operations `Equiv.lean` rewrites them to
+(`div_u_ge`, `div_s`, ...), with a zero divisor guarded to `Cells`' x-choice.
+Cells without a compact bit-vector form here (`$pow`, signed `$divfloor`,
+oversized memories, cut instances) are rejected with `Unsupported`.
 
 The property is the conjunction of the model's `assert` checks; `bad` is its
 negation. Its `assume` checks become `constraint`s. Inputs are named `in__<field>` so they can never be confused with a
@@ -123,6 +125,28 @@ class _Btor:
         """A 1-bit truth value: `x != 0`."""
         return x if w == 1 else self.op(1, "redor", x)
 
+    def divmod(self, n: Node) -> int:
+        """`$div`, `$mod`, `$divfloor`, `$modfloor`, exactly as the rewrites in
+        `Equiv.lean` (`div_u_ge`, `div_s`, ...) state them, so the Lean re-proof
+        sees the same operations: unsigned at the wider operand width, signed at
+        the widest of the operands and the output. BTOR2 follows SMT-LIB on a zero
+        divisor (`udiv`/`sdiv` give all ones or ±1); `Cells` gives 0 there, so the
+        quotient is guarded. Remainders by zero are `A` in both."""
+        op, (s, y, abus, bbus) = n.op, n.args
+        (x, wx), (z, wz) = self.bus(abus), self.bus(bbus)
+        if s and op == "divfloor":
+            raise Unsupported(f"{n.origin or n.name}: signed `$divfloor` has no BTOR2 form for the model checker")
+        W = max(wx, wz, y) if s else max(wx, wz)
+        x, z = self.ext(s, x, wx, W), self.ext(s, z, wz, W)
+        if op in ("div", "divfloor"):
+            q = self.op(W, "sdiv" if s else "udiv", x, z)
+            r = self.op(W, "ite", self.op(1, "eq", z, self.const(W, 0)), self.const(W, 0), q)
+        elif op == "mod" or not s:
+            r = self.op(W, "srem" if s else "urem", x, z)
+        else:  # signed modfloor
+            r = self.op(W, "smod", x, z)
+        return self.ext(s, r, W, y)
+
     # -- cells ------------------------------------------------------------------
 
     def node(self, n: Node) -> int:
@@ -163,6 +187,21 @@ class _Btor:
             W = max(y, wz)
             r = self.op(W, "sll", self.uext(x, y, W), self.uext(z, wz, W))
             return self.uext(r, W, y)
+        if op in ("div", "mod", "divfloor", "modfloor"):
+            return self.divmod(n)
+        if op in ("shift", "shiftx") and a[1 if op == "shift" else 0]:
+            # Signed shift amount: a negative `B` shifts left by `-B` (`Cells.shift`).
+            s = a[0] if op == "shift" else False
+            (x, wx), (z, wz) = self.bus(a[3] if op == "shift" else a[2]), \
+                self.bus(a[4] if op == "shift" else a[3])
+            X = max(y, wx)
+            x = self.ext(s, x, wx, X)
+            W = max(X, wz)
+            xw = self.uext(x, X, W)
+            neg = self.op(1, "slice", z, wz - 1, wz - 1)
+            left = self.op(W, "sll", xw, self.uext(self.op(wz, "neg", z), wz, W))
+            right = self.op(W, "srl", xw, self.uext(z, wz, W))
+            return self.uext(self.op(W, "ite", neg, left, right), W, y)
         if op in ("shr", "sshr") or (op in ("shift", "shiftx") and not a[1 if op == "shift" else 0]):
             if op in ("shift", "shiftx"):
                 s = a[0] if op == "shift" else False

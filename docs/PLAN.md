@@ -134,9 +134,11 @@ evaluation, so a theorem it closes depends on one `…bv_decide.ax` axiom per
 call. This is the same trust as `native_decide`: the Lean compiler. Cones
 closed by `rfl` add nothing.
 
-**Limits (fail closed).** Memories, division, `$pow`, signed shift amounts and
-cut instances are not translated to BTOR2 (prove on the flat model). Liveness
-and `cover` are not handled.
+**Limits (fail closed).** Memories over 1024 bits, `$pow`, signed `$divfloor`
+and cut instances are not translated to BTOR2 (prove on the flat model).
+Division, modulo and signed shift amounts are translated as the `BitVec`
+operations that `Equiv.lean`'s `cells_bv` rewrites produce (`div_u_ge`, `div_s`,
+...), so the Lean re-proof bit-blasts the same terms. Liveness is not handled.
 
 ## RTL ≡ gate-level netlist (M5)
 

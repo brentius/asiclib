@@ -152,16 +152,194 @@ theorem demux_eq (y : Nat) {w n : Nat} (a : BitVec w) (sel : BitVec n) :
     demux y a sel = (truncF y a) <<< (sel.setWidth (n + w) * BitVec.ofNat (n + w) w) := by
   rw [BitVec.shiftLeft_eq', toNat_scaled]; simp only [demux, shlF_eq]
 
+/-! ### Comparisons and right shifts without `max` widths
+
+`lt`, `le`, `eq`, `ne` extend both operands to `max n m`, and `shr`, `sshr` extend
+`A` to `max y n`. Unfolded as is, a mixed-width cell leaves `setWidth (max 8 4)`,
+which `bv_decide` abstracts as an opaque atom (a spurious counterexample). Like
+`shift_le`/`shift_ge`, these name the wider width instead; generated widths are
+numerals, so simp's discharger proves the side condition (`Nat.reduceLeDiff`). -/
+
+theorem lt_ge {s : Bool} {y n m : Nat} (h : m ≤ n) (a : BitVec n) (b : BitVec m) :
+    lt s y a b = ofBool y (if s then sltF (ext s n a) (ext s n b) else (ext s n a).ult (ext s n b)) := by
+  have e : max n m = n := Nat.max_eq_left h
+  simp only [lt]; rw [e]
+theorem lt_le {s : Bool} {y n m : Nat} (h : n ≤ m) (a : BitVec n) (b : BitVec m) :
+    lt s y a b = ofBool y (if s then sltF (ext s m a) (ext s m b) else (ext s m a).ult (ext s m b)) := by
+  have e : max n m = m := Nat.max_eq_right h
+  simp only [lt]; rw [e]
+theorem le_ge {s : Bool} {y n m : Nat} (h : m ≤ n) (a : BitVec n) (b : BitVec m) :
+    le s y a b = ofBool y (if s then sleF (ext s n a) (ext s n b) else (ext s n a).ule (ext s n b)) := by
+  have e : max n m = n := Nat.max_eq_left h
+  simp only [le]; rw [e]
+theorem le_le {s : Bool} {y n m : Nat} (h : n ≤ m) (a : BitVec n) (b : BitVec m) :
+    le s y a b = ofBool y (if s then sleF (ext s m a) (ext s m b) else (ext s m a).ule (ext s m b)) := by
+  have e : max n m = m := Nat.max_eq_right h
+  simp only [le]; rw [e]
+theorem eq_ge {s : Bool} {y n m : Nat} (h : m ≤ n) (a : BitVec n) (b : BitVec m) :
+    eq s y a b = ofBool y (ext s n a == ext s n b) := by
+  have e : max n m = n := Nat.max_eq_left h
+  simp only [eq]; rw [e]
+theorem eq_le {s : Bool} {y n m : Nat} (h : n ≤ m) (a : BitVec n) (b : BitVec m) :
+    eq s y a b = ofBool y (ext s m a == ext s m b) := by
+  have e : max n m = m := Nat.max_eq_right h
+  simp only [eq]; rw [e]
+theorem ne_ge {s : Bool} {y n m : Nat} (h : m ≤ n) (a : BitVec n) (b : BitVec m) :
+    ne s y a b = ofBool y (ext s n a != ext s n b) := by
+  have e : max n m = n := Nat.max_eq_left h
+  simp only [ne]; rw [e]
+theorem ne_le {s : Bool} {y n m : Nat} (h : n ≤ m) (a : BitVec n) (b : BitVec m) :
+    ne s y a b = ofBool y (ext s m a != ext s m b) := by
+  have e : max n m = m := Nat.max_eq_right h
+  simp only [ne]; rw [e]
+
+theorem shr_le {s : Bool} {y n m : Nat} (h : n ≤ y) (a : BitVec n) (b : BitVec m) :
+    shr s y a b = truncF y (ext s y a >>> b.toNat) := by
+  have e : max y n = y := Nat.max_eq_left h
+  simp only [shr]; rw [e]
+theorem shr_ge {s : Bool} {y n m : Nat} (h : y ≤ n) (a : BitVec n) (b : BitVec m) :
+    shr s y a b = truncF y (ext s n a >>> b.toNat) := by
+  have e : max y n = n := Nat.max_eq_right h
+  simp only [shr]; rw [e]
+theorem sshr_le {s : Bool} {y n m : Nat} (h : n ≤ y) (a : BitVec n) (b : BitVec m) :
+    sshr s y a b =
+      if s then truncF y (sshrF (ext true y a) b.toNat) else truncF y (ext false y a >>> b.toNat) := by
+  have e : max y n = y := Nat.max_eq_left h
+  simp only [sshr, shr]; rw [e]
+theorem sshr_ge {s : Bool} {y n m : Nat} (h : y ≤ n) (a : BitVec n) (b : BitVec m) :
+    sshr s y a b =
+      if s then truncF y (sshrF (ext true n a) b.toNat) else truncF y (ext false n a >>> b.toNat) := by
+  have e : max y n = n := Nat.max_eq_right h
+  simp only [sshr, shr]; rw [e]
+
 /-- `$lut`: bit `A` of the table, as the low bit of the `2^n`-bit table shifted by `A`. -/
 theorem lut_eq (y table : Nat) {n : Nat} (a : BitVec n) :
     lut y table a = ofBool y ((BitVec.ofNat (2 ^ n) table >>> a).getLsbD 0) := by
   simp only [lut, BitVec.ushiftRight_eq', BitVec.getLsbD_ushiftRight, Nat.add_zero,
     BitVec.getLsbD_ofNat, a.isLt, decide_true, Bool.true_and]
 
+/-! ### Division and modulo as core `BitVec` operations
+
+`div`, `mod`, `divfloor` and `modfloor` are defined on full-precision integers.
+These rewrite them to `BitVec` division at a width holding both operands (and,
+when signed, the output), so `bv_decide` can bit-blast them. Each comes in one
+variant per operand that can be the widest; the side conditions are numeral
+comparisons, discharged by `Nat.reduceLeDiff`. Division by zero agrees by
+construction: `x / 0 = 0` and `x % 0 = x` in `BitVec` (`udiv`, `sdiv`, `umod`,
+`srem`, `smod`), matching the x-choices of `Int.tdiv`, `Int.tmod`, `Int.fmod`.
+Signed `divfloor` has no `BitVec` counterpart and stays folded. -/
+
+private theorem lt_two_pow_of_le {n W : Nat} (x : BitVec n) (h : n ≤ W) : x.toNat < 2 ^ W :=
+  Nat.lt_of_lt_of_le x.isLt (Nat.pow_le_pow_right (by decide) h)
+
+theorem div_u_ge (y : Nat) {n m : Nat} (h : n ≤ m) (a : BitVec n) (b : BitVec m) :
+    div false y a b = BitVec.setWidth y (BitVec.setWidth m a / b) := by
+  simp only [div, toIntF_false, ← Int.ofNat_tdiv, ofIntF_eq, BitVec.ofInt_natCast]
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_setWidth, BitVec.toNat_udiv, Nat.mod_eq_of_lt (lt_two_pow_of_le a h)]
+
+theorem div_u_le (y : Nat) {n m : Nat} (h : m ≤ n) (a : BitVec n) (b : BitVec m) :
+    div false y a b = BitVec.setWidth y (a / BitVec.setWidth n b) := by
+  simp only [div, toIntF_false, ← Int.ofNat_tdiv, ofIntF_eq, BitVec.ofInt_natCast]
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_setWidth, BitVec.toNat_udiv, Nat.mod_eq_of_lt (lt_two_pow_of_le b h)]
+
+theorem mod_u_ge (y : Nat) {n m : Nat} (h : n ≤ m) (a : BitVec n) (b : BitVec m) :
+    mod false y a b = BitVec.setWidth y (BitVec.setWidth m a % b) := by
+  simp only [mod, toIntF_false, ← Int.ofNat_tmod, ofIntF_eq, BitVec.ofInt_natCast]
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_setWidth, BitVec.toNat_umod, Nat.mod_eq_of_lt (lt_two_pow_of_le a h)]
+
+theorem mod_u_le (y : Nat) {n m : Nat} (h : m ≤ n) (a : BitVec n) (b : BitVec m) :
+    mod false y a b = BitVec.setWidth y (a % BitVec.setWidth n b) := by
+  simp only [mod, toIntF_false, ← Int.ofNat_tmod, ofIntF_eq, BitVec.ofInt_natCast]
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_setWidth, BitVec.toNat_umod, Nat.mod_eq_of_lt (lt_two_pow_of_le b h)]
+
+/-- Unsigned operands are non-negative, so floor and truncating division agree. -/
+theorem divfloor_u (y : Nat) {n m : Nat} (a : BitVec n) (b : BitVec m) :
+    divfloor false y a b = div false y a b := by
+  simp only [divfloor, div, toIntF_false]
+  rw [Int.fdiv_eq_tdiv_of_nonneg (Int.natCast_nonneg _) (Int.natCast_nonneg _)]
+
+theorem modfloor_u (y : Nat) {n m : Nat} (a : BitVec n) (b : BitVec m) :
+    modfloor false y a b = mod false y a b := by
+  simp only [modfloor, mod, toIntF_false]
+  rw [Int.fmod_eq_tmod_of_nonneg (Int.natCast_nonneg _) (Int.natCast_nonneg _)]
+
+private theorem bmod_two_pow_bmod {x : Int} {y W : Nat} (hy : y ≤ W) :
+    (x.bmod (2 ^ W)).bmod (2 ^ y) = x.bmod (2 ^ y) :=
+  Int.bmod_bmod_of_dvd (by exact_mod_cast Nat.pow_dvd_pow 2 hy)
+
+/-- Signed `$div` through `sdiv` at any width `W` holding the operands and the
+output: the one overflow of `sdiv` (`intMin / -1`) wraps exactly as truncating
+the true quotient to `y ≤ W` bits does. -/
+theorem div_s (W : Nat) {y n m : Nat} (hn : n ≤ W) (hm : m ≤ W) (hy : y ≤ W)
+    (a : BitVec n) (b : BitVec m) :
+    div true y a b = BitVec.signExtend y (BitVec.sdiv (a.signExtend W) (b.signExtend W)) := by
+  apply BitVec.eq_of_toInt_eq
+  rw [BitVec.toInt_signExtend, BitVec.toInt_sdiv, BitVec.toInt_signExtend_of_le hn,
+    BitVec.toInt_signExtend_of_le hm, Nat.min_eq_left hy, bmod_two_pow_bmod hy]
+  simp only [div, toIntF_true, ofIntF_eq, BitVec.toInt_ofInt]
+
+theorem mod_s (W : Nat) {y n m : Nat} (hn : n ≤ W) (hm : m ≤ W) (hy : y ≤ W)
+    (a : BitVec n) (b : BitVec m) :
+    mod true y a b = BitVec.signExtend y (BitVec.srem (a.signExtend W) (b.signExtend W)) := by
+  apply BitVec.eq_of_toInt_eq
+  rw [BitVec.toInt_signExtend, BitVec.toInt_srem, BitVec.toInt_signExtend_of_le hn,
+    BitVec.toInt_signExtend_of_le hm, Nat.min_eq_left hy]
+  simp only [mod, toIntF_true, ofIntF_eq, BitVec.toInt_ofInt]
+
+theorem modfloor_s (W : Nat) {y n m : Nat} (hn : n ≤ W) (hm : m ≤ W) (hy : y ≤ W)
+    (a : BitVec n) (b : BitVec m) :
+    modfloor true y a b = BitVec.signExtend y (BitVec.smod (a.signExtend W) (b.signExtend W)) := by
+  apply BitVec.eq_of_toInt_eq
+  rw [BitVec.toInt_signExtend, BitVec.toInt_smod, BitVec.toInt_signExtend_of_le hn,
+    BitVec.toInt_signExtend_of_le hm, Nat.min_eq_left hy]
+  simp only [modfloor, toIntF_true, ofIntF_eq, BitVec.toInt_ofInt]
+
+-- One instance per choice of the widest of `y`, `n`, `m` (for `simp`, whose
+-- discharger proves the numeral side conditions).
+theorem div_s_y {y n m : Nat} (hn : n ≤ y) (hm : m ≤ y) (a : BitVec n) (b : BitVec m) :
+    div true y a b = BitVec.signExtend y (BitVec.sdiv (a.signExtend y) (b.signExtend y)) :=
+  div_s y hn hm (Nat.le_refl y) a b
+theorem div_s_n {y n m : Nat} (hm : m ≤ n) (hy : y ≤ n) (a : BitVec n) (b : BitVec m) :
+    div true y a b = BitVec.signExtend y (BitVec.sdiv (a.signExtend n) (b.signExtend n)) :=
+  div_s n (Nat.le_refl n) hm hy a b
+theorem div_s_m {y n m : Nat} (hn : n ≤ m) (hy : y ≤ m) (a : BitVec n) (b : BitVec m) :
+    div true y a b = BitVec.signExtend y (BitVec.sdiv (a.signExtend m) (b.signExtend m)) :=
+  div_s m hn (Nat.le_refl m) hy a b
+theorem mod_s_y {y n m : Nat} (hn : n ≤ y) (hm : m ≤ y) (a : BitVec n) (b : BitVec m) :
+    mod true y a b = BitVec.signExtend y (BitVec.srem (a.signExtend y) (b.signExtend y)) :=
+  mod_s y hn hm (Nat.le_refl y) a b
+theorem mod_s_n {y n m : Nat} (hm : m ≤ n) (hy : y ≤ n) (a : BitVec n) (b : BitVec m) :
+    mod true y a b = BitVec.signExtend y (BitVec.srem (a.signExtend n) (b.signExtend n)) :=
+  mod_s n (Nat.le_refl n) hm hy a b
+theorem mod_s_m {y n m : Nat} (hn : n ≤ m) (hy : y ≤ m) (a : BitVec n) (b : BitVec m) :
+    mod true y a b = BitVec.signExtend y (BitVec.srem (a.signExtend m) (b.signExtend m)) :=
+  mod_s m hn (Nat.le_refl m) hy a b
+theorem modfloor_s_y {y n m : Nat} (hn : n ≤ y) (hm : m ≤ y) (a : BitVec n) (b : BitVec m) :
+    modfloor true y a b = BitVec.signExtend y (BitVec.smod (a.signExtend y) (b.signExtend y)) :=
+  modfloor_s y hn hm (Nat.le_refl y) a b
+theorem modfloor_s_n {y n m : Nat} (hm : m ≤ n) (hy : y ≤ n) (a : BitVec n) (b : BitVec m) :
+    modfloor true y a b = BitVec.signExtend y (BitVec.smod (a.signExtend n) (b.signExtend n)) :=
+  modfloor_s n (Nat.le_refl n) hm hy a b
+theorem modfloor_s_m {y n m : Nat} (hn : n ≤ m) (hy : y ≤ m) (a : BitVec n) (b : BitVec m) :
+    modfloor true y a b = BitVec.signExtend y (BitVec.smod (a.signExtend m) (b.signExtend m)) :=
+  modfloor_s m hn (Nat.le_refl m) hy a b
+
 end ASIClib.Cells
 
 -- `$shift` is rewritten only through these (never unfolded: that leaves `max y n`)
 attribute [cells_bv] ASIClib.Cells.shift_le ASIClib.Cells.shift_ge
+
+-- Division and modulo, likewise only through these
+attribute [cells_bv] ASIClib.Cells.div_u_ge ASIClib.Cells.div_u_le
+  ASIClib.Cells.mod_u_ge ASIClib.Cells.mod_u_le
+  ASIClib.Cells.divfloor_u ASIClib.Cells.modfloor_u
+  ASIClib.Cells.div_s_y ASIClib.Cells.div_s_n ASIClib.Cells.div_s_m
+  ASIClib.Cells.mod_s_y ASIClib.Cells.mod_s_n ASIClib.Cells.mod_s_m
+  ASIClib.Cells.modfloor_s_y ASIClib.Cells.modfloor_s_n ASIClib.Cells.modfloor_s_m
 
 attribute [cells_bv] ASIClib.Cells.arst
   ASIClib.Cells.mux ASIClib.Cells.bwmux ASIClib.Cells.ext
@@ -170,14 +348,16 @@ attribute [cells_bv] ASIClib.Cells.arst
   ASIClib.Cells.not ASIClib.Cells.pos ASIClib.Cells.neg
   ASIClib.Cells.and ASIClib.Cells.or ASIClib.Cells.xor ASIClib.Cells.xnor
   ASIClib.Cells.add ASIClib.Cells.sub ASIClib.Cells.mul
-  ASIClib.Cells.lt ASIClib.Cells.le ASIClib.Cells.gt ASIClib.Cells.ge
-  ASIClib.Cells.eq ASIClib.Cells.ne
+  ASIClib.Cells.lt_ge ASIClib.Cells.lt_le ASIClib.Cells.le_ge ASIClib.Cells.le_le
+  ASIClib.Cells.gt ASIClib.Cells.ge
+  ASIClib.Cells.eq_ge ASIClib.Cells.eq_le ASIClib.Cells.ne_ge ASIClib.Cells.ne_le
   ASIClib.Cells.reduceAnd ASIClib.Cells.reduceOr ASIClib.Cells.reduceBool
   ASIClib.Cells.reduceXor ASIClib.Cells.reduceXnor ASIClib.Cells.parity_eq
   ASIClib.Cells.parityUpTo_succ ASIClib.Cells.parityUpTo_zero
   ASIClib.Cells.bmux_eq ASIClib.Cells.demux_eq ASIClib.Cells.lut_eq
   ASIClib.Cells.logicNot ASIClib.Cells.logicAnd ASIClib.Cells.logicOr
-  ASIClib.Cells.shl ASIClib.Cells.sshl ASIClib.Cells.shr ASIClib.Cells.sshr
+  ASIClib.Cells.shl ASIClib.Cells.sshl
+  ASIClib.Cells.shr_le ASIClib.Cells.shr_ge ASIClib.Cells.sshr_le ASIClib.Cells.sshr_ge
   ASIClib.Cells.shiftx_free ASIClib.Cells.sshrF ASIClib.Cells.shrN
   ASIClib.Cells.ofNatF_eq ASIClib.Cells.lit_eq ASIClib.Cells.zeroF_eq ASIClib.Cells.addF_eq
   ASIClib.Cells.subF_eq ASIClib.Cells.mulF_eq ASIClib.Cells.negF_eq ASIClib.Cells.notF_eq
