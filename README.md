@@ -17,6 +17,9 @@ Most hardware workflows don't have a formal specification - instead, they have R
 
 ## Prerequisites & Installation
 
+If you're developing ASIClib from a Git checkout, start with the
+[development setup](docs/DEVELOPMENT.md).
+
 **Requirements:**
 
 * **Python ≥ 3.11**
