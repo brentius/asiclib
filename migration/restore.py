@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
@@ -27,9 +28,18 @@ def resolve_member(root: Path, name: str) -> Path:
     ):
         raise ValueError(f"Unsafe archive path: {name}")
     target = root.joinpath(*relative.parts)
-    if not target.resolve().is_relative_to(root.resolve()):
+    resolved = target.resolve()
+    if not resolved.is_relative_to(root.resolve()):
         raise ValueError(f"Archive path escapes {root}: {name}")
-    return target
+
+    # Windows also needs the extended path prefix for paths over MAX_PATH
+    # when the machine has not opted into long Win32 paths.
+    native = str(resolved)
+    if os.name != "nt" or native.startswith("\\\\?\\"):
+        return resolved
+    if native.startswith("\\\\"):
+        native = "UNC\\" + native[2:]
+    return Path("\\\\?\\" + native)
 
 
 def workspace_path(name: str) -> Path:
