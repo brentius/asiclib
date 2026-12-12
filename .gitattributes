@@ -1,2 +1,5 @@
 * text=auto eol=lf
 *.olean binary
+migration/*.bundle binary
+migration/*.zip binary
+migration/workspace.zip.* binary
