@@ -1,7 +1,7 @@
 # Development setup
 
 Clone the branch you plan to work on and run the setup from its repository root.
-The commands below use Git and Python 3.11 or newer. Python 3.11 and 3.12 match
+The commands below use Git and Python 3.11 or newer. Python 3.15 matches
 the CI jobs.
 
 ## Windows x64
