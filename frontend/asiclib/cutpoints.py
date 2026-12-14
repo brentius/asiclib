@@ -98,17 +98,9 @@ def _m(w: int) -> int:
     return (1 << w) - 1
 
 
-def _ext(signed: bool, y: int, n: int, x: int) -> int:
-    """`Cells.ext`: `x` (an `n`-bit value) extended or truncated to `y` bits."""
-    if y <= n:
-        return x & _m(y)
-    if signed and n > 0 and (x >> (n - 1)) & 1:
-        return x | (_m(y) ^ _m(n))
-    return x
-
-
 def _ext_all(signed: bool, y: int, n: int, ws: list[int]) -> list[int]:
-    """`_ext` over a list of words, with the identity cases not copied."""
+    """`Cells.ext` over a list of words (each an `n`-bit value extended or truncated
+    to `y` bits), with the identity cases not copied."""
     if y == n:
         return ws
     if y < n:
@@ -118,11 +110,6 @@ def _ext_all(signed: bool, y: int, n: int, ws: list[int]) -> list[int]:
         return ws
     hi, top = _m(y) ^ _m(n), n - 1
     return [x | hi if (x >> top) & 1 else x for x in ws]
-
-
-def _int(signed: bool, w: int, x: int) -> int:
-    """`Cells.toIntF`."""
-    return x - (1 << w) if signed and w > 0 and (x >> (w - 1)) & 1 else x
 
 
 def _shl(w: int, x: int, k: int) -> int:
@@ -225,10 +212,6 @@ class ModelEval:
         """The node's value per sampled cycle, or None when it has none."""
         v = self.vals.get(("w", node_name))
         return None if v is None else self.words_of(v)
-
-    def packed(self, node_name: str) -> int | None:
-        v = self.vals.get(("w", node_name))
-        return None if v is None or v.w != 1 else v.p
 
     # -- buses -----------------------------------------------------------------
 

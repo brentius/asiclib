@@ -23,20 +23,11 @@ Nothing in the Metronome repository was changed.
 
 ## Still to take
 
-- **`rtlil.py` → the M1 emitter.** The `Cone` and `DffCone` classes are the seed.
-  Their limits are exactly the M1 work list:
-  - the 13-cell subset;
-  - no partial bus slices;
-  - fixed `clk`/`rst_s` names;
-  - one translator subclass per cut (`BankVariant` and others).
 - **The mutation harnesses** in the `*_check.py` extractors (RTL is mutated on
   temporary copies and the proof must fail). These become a generic
   `asiclib mutate` once models are generated.
 - **`E2E/Load.lean` and `Stim.boot`/`write`/`hostRead`.** These are
   Metronome-specific and stay there, as client code.
-- **`Scenario.diagnose`-style debugging** is ported. Metronome's
-  `e2e/check_*.py` cross-checks against the Python model become the M2
-  differential tests.
 
 ## Metronome as a client
 

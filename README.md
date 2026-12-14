@@ -206,8 +206,9 @@ See `docs/PLAN.md` for the full roadmap.
 * **M5 (Done):** RTL ≡ gate-level netlist equivalence on Liberty cells.
 
 * **M6:** Clock gates, latches on gated clocks, general level-sensitive latches,
-  declared clock ratios, design views, and multiple clock domains. See the
-  [roadmap](docs/PLAN.md#milestones) for remaining cell support.
+  set/reset flops and latches, declared clock ratios, design views, and multiple
+  clock domains. Registers on both edges of one clock remain out of scope; see the
+  [roadmap](docs/PLAN.md#milestones).
 
 * **M7 (In Progress):**
 
@@ -225,8 +226,10 @@ lean/ASIClibTest/    Smoke tests and examples (instances use native_decide)
 frontend/asiclib/    Python CLI, config, Yosys driver, netlist IR, and inventory
 frontend/tests/      Frontend pytest suite
 examples/            Example designs with design.toml
-clients/metronome/   Metronome adapter (built against a Metronome checkout)
-docs/                Roadmap (PLAN.md) and harvest log (HARVEST.md)
+clients/metronome/   Metronome adapter and configs (built against a Metronome checkout)
+clients/ns_mu/       ns_mu accelerator configs (ASAP7 Liberty fetched by fetch_asap7.py)
+scripts/             Developer setup (setup-dev.ps1)
+docs/                Spec, tutorial, development setup, roadmap (PLAN.md), harvest log
 
 ```
 

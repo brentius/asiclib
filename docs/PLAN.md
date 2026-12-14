@@ -47,7 +47,7 @@ RTL ──Yosys (fixed recipe, hashed)──▶ netlist JSON ──emitter──
 | **M3** | Cuts (`keep_hierarchy`), generated wiring, and a proof that `composed_eq_flat` | **done** |
 | **M4** | Invariant certificates (PDR → Lean), plus contracts between cuts | **done** |
 | **M5** | Tier-0 equivalence: gate-level netlists with Liberty-derived cells, RTL ≡ netlist | **done** |
-| **M6** | Tier-1 assertions and interface protocols, latches and multiple clocks | Clock gates, level-sensitive latches, independent and related clock domains, `valid_ready`, `req_ack`, APB, AXI-Lite and SPI. Set/reset latches and flops remain open. |
+| **M6** | Tier-1 assertions and interface protocols, latches and multiple clocks | Clock gates, level-sensitive latches, independent and related clock domains, set/reset flops and latches (`$dffsr`, `$aldff`, `$dlatchsr`, `$sr`), `valid_ready`, `req_ack`, APB, AXI-Lite, AXI4-Stream, Wishbone, Gray-pointer CDC and SPI. Registers on both edges of one clock remain out of scope. |
 | **M7** | Validation: an unrelated small design end to end; Metronome as a client (its RTL ≡ LibreLane netlist, its scenarios re-proved on the generated model) | in progress: ns_mu v3 core: synthesis ≡ simulation proved; real-data difftest found a silent Yosys front-end bug in its RTL, and with a one-line workaround the model matches the bit-exact reference ([clients/ns_mu](../clients/ns_mu/README.md)); Metronome v4.0 modelled (latches) and difftested; RTL ≡ netlist open for both ([clients/metronome](../clients/metronome/README.md)) |
 
 ## Cuts (M3)

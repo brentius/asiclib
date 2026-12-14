@@ -307,12 +307,6 @@ class _EquivParts:
         return base, shards, final
 
 
-def emit_equiv(flat: Model, fns: str, comp: Model, cns: str, fdefs: list[str], cdefs: list[str],
-               imports: tuple[str, ...], ns: str) -> str:
-    """`composed_eq_flat`: `abs` maps a composed state to the flat one."""
-    return _cut_equiv_parts(flat, fns, comp, cns, fdefs, cdefs, imports, ns).single_file()
-
-
 def _cut_equiv_parts(flat: Model, fns: str, comp: Model, cns: str, fdefs: list[str], cdefs: list[str],
                      imports: tuple[str, ...], ns: str) -> _EquivParts:
     matches = [(m.field, m.path, m.leaf.expr, m.leaf.kind) for m in match_state(flat, comp)]

@@ -1,9 +1,36 @@
-.lake/
-build/
-dist/
+# Lean / Lake build output
+/.lake/
+
+# Python
 __pycache__/
+*.py[cod]
 *.egg-info/
-.pytest_cache/
+/build/
+/dist/
 .venv/
-.work/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ASIClib run output: per-design work directories (reports, covers, safety,
+# cex.vcd, result cache) and scratch work trees used by the docs and clients
 .asiclib/
+/.work/
+*.vcd
+*.fst
+
+# Local agent role files and plans (see AGENTS.md); not shared
+/BOTS/
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Claude Code per-user settings (the shared .claude/settings.json is tracked)
+.claude/settings.local.json

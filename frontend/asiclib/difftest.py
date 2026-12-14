@@ -657,18 +657,6 @@ def run_yosys_eval(netlist_json: Path, model: Model, rows: list[list[int]], work
     return [[b.get(s.origin, "x" * s.width) for s, _ in model.outputs] for b in blocks]
 
 
-def difftest_eval(netlist_json: Path, model: Model, cycles: int = 200, seed: int = 1,
-                  workdir: str | Path | None = None) -> Result:
-    """The model against Yosys's evaluator on the same netlist (combinational)."""
-    rows = stimulus(model, cycles, seed)
-    with tempfile.TemporaryDirectory(prefix="asiclib-eval-") as tmp:
-        work = Path(workdir).resolve() if workdir else Path(tmp)
-        work.mkdir(parents=True, exist_ok=True)
-        lean = run_lean(model, rows, work)
-        ref = run_yosys_eval(netlist_json, model, rows, work)
-    return compare(model, lean, ref, cycles)
-
-
 def _match(a: str, b: str) -> bool:
     return len(a) == len(b) and all(y in "xXzZ" or x == y for x, y in zip(a, b))
 
