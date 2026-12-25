@@ -82,7 +82,11 @@ done
 
 export PATH="$HOME/.elan/bin:$suite_dir/bin:$PATH"
 printf '%s\n' "$suite_dir/bin" "$HOME/.elan/bin" >> "$GITHUB_PATH"
+for tool in yosys iverilog vvp pono btormc yosys-abc bitwuzla z3 yices-smt2 lake; do
+  if ! command -v "$tool"; then
+    echo "::error::$tool is missing after the install"
+    exit 1
+  fi
+done
 yosys -V
-iverilog -V | head -n 1 || true
-for tool in vvp pono btormc yosys-abc bitwuzla; do command -v "$tool"; done
 lean --version
