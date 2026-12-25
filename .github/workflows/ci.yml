@@ -39,8 +39,13 @@ jobs:
         run: python -m pytest -q -ra
 
   full:
-    name: ${{ (github.event_name == 'schedule' || inputs.suite == 'latest') && 'OSS CAD Suite canary' || 'Full suite (Yosys, iverilog, Lean)' }}
+    name: ${{ (github.event_name == 'schedule' || inputs.suite == 'latest') && 'OSS CAD Suite canary' || 'Full suite (Yosys, iverilog, Lean)' }} ${{ matrix.shard }}
     runs-on: ubuntu-latest
+    strategy:
+      # Every shard reports, so one run shows all the failures.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-python@v7.1.0
@@ -79,10 +84,14 @@ jobs:
         # `worksteal` balances the long Lean tests across workers; the Lean worker pool is
         # shared per process, so idle workers can take tests from busy ones.
         # The inner pools are capped to avoid oversubscribing the 4-core runner.
+        # durations.json only balances the shards: a test missing from it still runs.
         env:
           ASICLIB_LEAN_WORKERS: "1"
           ASICLIB_PROOF_WORKERS: "2"
-        run: python -m pytest -q -n auto --dist worksteal
+        run: >-
+          python -m pytest -q -n auto --dist worksteal
+          --splits ${{ strategy.job-total }} --group ${{ matrix.shard }}
+          --splitting-algorithm least_duration --durations-path frontend/tests/durations.json
 
   dist:
     name: Build and verify Python distributions
