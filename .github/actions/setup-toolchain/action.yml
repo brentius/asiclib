@@ -1,0 +1,23 @@
+name: Set up the ASIClib toolchain
+description: >
+  Installs OSS CAD Suite, the Lean toolchain named in lean-toolchain and (optionally) ASIClib
+  itself, all at once. Each archive is unpacked while it downloads.
+inputs:
+  suite:
+    description: OSS CAD Suite release tag (YYYY-MM-DD); empty means the latest release
+    default: ""
+  extras:
+    description: ASIClib extras to pip install in editable mode; empty skips the install
+    default: ""
+  github-token:
+    description: Token used to look up the latest OSS CAD Suite release
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SUITE: ${{ inputs.suite }}
+        EXTRAS: ${{ inputs.extras }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: bash "$GITHUB_ACTION_PATH/setup.sh"
