@@ -50,6 +50,13 @@ asiclib prove examples/rr_arbiter/design.toml
 python -m pytest -q -ra
 ```
 
+CI splits the full suite across eight runners, balanced by `frontend/tests/durations.json`.
+A test missing from that file still runs. Refresh the timings when shards drift apart:
+
+```bash
+python -m pytest -q -n auto --store-durations --durations-path frontend/tests/durations.json
+```
+
 ## Client projects
 
 The bundled examples and standard tests work from the ASIClib checkout. The
