@@ -122,10 +122,10 @@ jobs:
       - name: Build and verify Python distributions
         run: |
           set -euo pipefail
-          python -m pip install build twine
+          python -m pip install uv
           dist_dir="$RUNNER_TEMP/asiclib-dist"
-          python -m build --outdir "$dist_dir"
-          python -m twine check --strict "$dist_dir"/*
+          uv build --out-dir "$dist_dir"
+          uvx twine check --strict "$dist_dir"/*
           export ASICLIB_LEAN_ROOT="$GITHUB_WORKSPACE"
           export ASICLIB_LEAN_WORKERS=1
           unset PYTHONPATH
@@ -136,8 +136,8 @@ jobs:
             (
               package_name="$(basename "$package")"
               smoke_dir="$RUNNER_TEMP/smoke-$package_name"
-              python -m venv "$smoke_dir/venv"
-              "$smoke_dir/venv/bin/python" -m pip install --no-deps "$package"
+              uv venv --python "$(command -v python)" "$smoke_dir/venv"
+              uv pip install --python "$smoke_dir/venv/bin/python" --no-deps "$package"
               "$smoke_dir/venv/bin/asiclib" --version
               "$smoke_dir/venv/bin/asiclib" check "$GITHUB_WORKSPACE/examples/uart_tx/design.toml" \
                 --only netlist --workdir "$smoke_dir" --json
